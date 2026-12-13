@@ -1,3 +1,17 @@
+## [0.34.2] - 13 décembre 2026
+
+### ⚡ Retrait du print DEBUG résiduel dans `_ensure_unit`
+
+- `_ensure_unit` (`hubctl_cli/actions.py`) imprimait une ligne
+  `DEBUG ensure_unit: source=… existe=…` à chaque (re)pose d'unit systemd
+  (hubctl-update, hubctl-atelier) → pollution des sorties CLI et des journaux.
+- Fix reporté de l'host d'origine (commit `17d26e0`, branche
+  `fix/remove-debug-print-ensure-unit`, jamais poussée) : même diff exact,
+  1 ligne supprimée, re-déroulé sur le main courant (0.34.1).
+- Tests : ciblés `_ensure*` 264/266 verts ; 2 échecs pré-existants PROUVÉS
+  par cycle stash (identiques avec/sans fix — environnement hôte : services
+  réels ports 8777/8778).
+
 ## [0.34.1] - 13 décembre 2026
 
 ### ⚡ Images attendues d'une app : lues RÉSOLUES par compose (config)
