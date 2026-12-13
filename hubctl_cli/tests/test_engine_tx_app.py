@@ -1209,7 +1209,8 @@ def test_app_prepare_plan_shape_and_step_order(tmp_path):
     compose = [(c, kw) for c, kw in runner.calls if c[:2] == ["docker", "compose"]]
     assert [c for c, _kw in compose] == [
         ["docker", "compose", "-p", "monapp", "images", "--format", "json"],
-        ["docker", "compose", "-p", "monapp", "build"]]
+        ["docker", "compose", "-p", "monapp", "build"],
+        ["docker", "compose", "-p", "monapp", "config"]]
     assert all(kw["cwd"] == work_app for _c, kw in compose)
     assert not [(c, kw) for c, kw in runner.calls
                 if c[0] == "docker" and kw.get("cwd")

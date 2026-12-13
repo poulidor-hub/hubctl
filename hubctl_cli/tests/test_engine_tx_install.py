@@ -363,7 +363,8 @@ def test_install_prepare_clones_into_workspace_and_builds(tmp_path):
     clone = [c for c, _kw in runner.calls if c[:2] == ["git", "clone"]]
     assert clone == [["git", "clone", "--branch", "main", str(fx.remote_app), str(work_app)]]
     compose = _compose_calls(runner)
-    assert [c for c, _kw in compose] == [["docker", "compose", "-p", "monapp", "build"]]
+    assert [c for c, _kw in compose] == [["docker", "compose", "-p", "monapp", "build"],
+                                         ["docker", "compose", "-p", "monapp", "config"]]
     assert compose[0][1]["cwd"] == work_app
     assert compose[0][1]["timeout"] == proc.Budgets().build
     inspects = [c[3] for c, _kw in runner.calls if c[:3] == ["docker", "image", "inspect"]]
@@ -378,6 +379,78 @@ def test_install_prepare_clones_into_workspace_and_builds(tmp_path):
     # rien en vivant
     assert not (fx.parc / "APPS" / "monapp").exists()
     assert (fx.socle_dir / "VERSION").read_text().strip() == "2.46.0"
+
+
+def _docker_compose_config_script(resolved: str, *, config_fails: bool = False):
+    """Fabrique ``docker`` pour HybridRunner : ``compose config`` rend le
+    compose RÉSOLU (``config_fails`` → échec code 1, repli testé), le reste
+    des commandes docker en succès vide."""
+    def factory(cmd, kw):
+        if "config" in cmd[1:]:
+            code = 1 if config_fails else 0
+            return proc.CmdResult(returncode=code, timed_out=False,
+                                  duration=0.0,
+                                  stdout="" if config_fails else resolved)
+        return proc.CmdResult(returncode=0, timed_out=False,
+                              duration=0.0, stdout="")
+    return factory
+
+
+def test_install_prepare_resolves_compose_image_variables(tmp_path):
+    """Les composes d'apps récents déclarent ``image:`` avec des variables
+    compose (``${APP_SLUG:-monapp}-api``) : les tags attendus par la bascule
+    sont lus RÉSOLUS par compose lui-même (``docker compose config`` dans le
+    work space — le même moteur que le build, ``.env`` final lu) — jamais
+    les littéraux, que le démon refuse (« invalid reference format :
+    repository name (library/${APP_SLUG) must be lowercase », fausse
+    négative du contrôle d'images, constat du 13/12/2026 sur une app au
+    compose à variables)."""
+    fx = helpers.make_app_parc(tmp_path)
+    _remove_live_app(fx)
+    compose = helpers.APP_COMPOSE.replace(
+        "${APP_SLUG:-mon-app}", "${APP_SLUG:-monapp}").replace(
+        "  api:\n    build:",
+        "  api:\n    image: ${APP_SLUG:-monapp}-api\n    build:").replace(
+        "  frontend:\n    build:",
+        "  frontend:\n    image: ${APP_SLUG:-monapp}-frontend\n    build:")
+    helpers.publish_app_release(fx, "4.12.0", compose=compose)
+    resolved = compose.replace("${APP_SLUG:-monapp}", "monapp")
+    runner = helpers.HybridRunner(script={"docker": _docker_compose_config_script(resolved)})
+    tx = _install_tx(fx, runner, values=INSTALL_VALUES)
+    plan = txmod.prepare_app_install(tx)
+    assert plan["build_images"] == ["monapp-api", "monapp-frontend"]
+    inspects = [c[3] for c, _kw in runner.calls
+                if c[:3] == ["docker", "image", "inspect"]]
+    assert inspects == ["poulidor/socle-api:2.46.0", "poulidor/socle-web:2.46.0",
+                        "monapp-api", "monapp-frontend"]
+    assert not [c for c, _kw in runner.calls
+                if c[:3] == ["docker", "image", "inspect"] and "${" in c[3]]
+
+
+def test_install_prepare_image_vars_fallback_expands_from_final_env(tmp_path):
+    """``docker compose config`` indisponible (compose ancien) : repli sur
+    l'expansion locale ``${VAR}`` / ``${VAR:-défaut}`` depuis le ``.env``
+    final du work space (APP_SLUG=monapp) — toujours jamais de littéral
+    ``${…}`` passé au démon."""
+    fx = helpers.make_app_parc(tmp_path)
+    _remove_live_app(fx)
+    compose = helpers.APP_COMPOSE.replace(
+        "  api:\n    build:",
+        "  api:\n    image: ${APP_SLUG:-monapp}-api\n    build:").replace(
+        "  frontend:\n    build:",
+        "  frontend:\n    image: ${APP_SLUG:-monapp}-frontend\n    build:")
+    helpers.publish_app_release(fx, "4.12.0", compose=compose)
+    runner = helpers.HybridRunner(script={"docker": _docker_compose_config_script(
+        "", config_fails=True)})
+    tx = _install_tx(fx, runner, values=INSTALL_VALUES)
+    plan = txmod.prepare_app_install(tx)
+    assert plan["build_images"] == ["monapp-api", "monapp-frontend"]
+    inspects = [c[3] for c, _kw in runner.calls
+                if c[:3] == ["docker", "image", "inspect"]]
+    assert inspects == ["poulidor/socle-api:2.46.0", "poulidor/socle-web:2.46.0",
+                        "monapp-api", "monapp-frontend"]
+    assert not [c for c, _kw in runner.calls
+                if c[:3] == ["docker", "image", "inspect"] and "${" in c[3]]
 
 
 def _publish_without(fx, name: str) -> None:
@@ -1250,6 +1323,7 @@ def test_install_honours_identity_folder_and_project(tmp_path):
     assert (tx.app_dir / "VERSION").read_text().strip() == "4.11.0"
     compose = [c for c, _kw in _compose_calls(runner)]
     assert compose == [["docker", "compose", "-p", "dossier_app", "build"],
+                       ["docker", "compose", "-p", "dossier_app", "config"],
                        ["docker", "compose", "-p", "dossier_app", "up", "-d"],
                        ["docker", "compose", "-p", "dossier_app", "restart", "api"],
                        ["docker", "compose", "-p", "dossier_app", "restart", "frontend"]]
