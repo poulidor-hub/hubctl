@@ -162,6 +162,12 @@ def build_parser() -> argparse.ArgumentParser:
                                     "branches mergées)")
     doctor_parser.add_argument("--yes", dest="doctor_yes", action="store_true",
                                help="Appliquer sans confirmation interactive")
+    doctor_parser.add_argument("--app", dest="doctor_apps", action="append",
+                               metavar="SLUG",
+                               help="limiter le diagnostic à ces apps (répétable)")
+    doctor_parser.add_argument("--apps-only", dest="doctor_apps_only",
+                               action="store_true",
+                               help="sauter méta/HUB_base/env/toolchain (apps seules)")
 
     # repair — auto-réparation one-shot du parc (bloc cloné de doctor)
     repair_parser = sub.add_parser(
@@ -712,7 +718,9 @@ def _run(args) -> int:
         console = RichConsole()
         try:
             return action_doctor(console=console, fix=args.doctor_fix,
-                                 assume_yes=args.doctor_yes)
+                                 assume_yes=args.doctor_yes,
+                                 apps=args.doctor_apps,
+                                 include_static=not args.doctor_apps_only)
         except Exception as e:
             print(f"❌ doctor a échoué : {e}")
             return 1

@@ -32,7 +32,7 @@ def _f(ok: bool, check: str = "hub_base.aligned_origin",
 def test_doctor_reports_and_returns_1_when_problem(monkeypatch):
     monkeypatch.setattr(
         actions.park_checks, "run_checks",
-        lambda root, apps: [_f(False, remedy="git -C X reset --hard origin/main")],
+        lambda root, apps, *, include_static=True: [_f(False, remedy="git -C X reset --hard origin/main")],
     )
     con = Console()
     rc = actions.action_doctor(console=con, parc_root=Path("/tmp/fake"), apps=[])
@@ -42,7 +42,7 @@ def test_doctor_reports_and_returns_1_when_problem(monkeypatch):
 def test_doctor_returns_0_when_healthy(monkeypatch):
     monkeypatch.setattr(
         actions.park_checks, "run_checks",
-        lambda root, apps: [_f(True)],
+        lambda root, apps, *, include_static=True: [_f(True)],
     )
     con = Console()
     rc = actions.action_doctor(console=con, parc_root=Path("/tmp/fake"), apps=[])
@@ -53,7 +53,7 @@ def test_doctor_fix_applies_and_returns_0(monkeypatch):
     problems = [_f(False, remedy="git -C X reset --hard origin/main")]
     calls = {"n": 0}
 
-    def fake_run_checks(root, apps):
+    def fake_run_checks(root, apps, *, include_static=True):
         calls["n"] += 1
         return list(problems) if calls["n"] == 1 else [_f(True)]
 
@@ -73,7 +73,7 @@ def test_doctor_fix_without_yes_is_interactive(monkeypatch):
     """Sans --yes, la console est passée à apply_safe_fixes (confirmation)."""
     monkeypatch.setattr(
         actions.park_checks, "run_checks",
-        lambda root, apps: [_f(False, remedy="r")],
+        lambda root, apps, *, include_static=True: [_f(False, remedy="r")],
     )
     apply_mock = mock.Mock(return_value=0)
     monkeypatch.setattr(actions.park_checks, "apply_safe_fixes", apply_mock)
@@ -91,7 +91,8 @@ def test_doctor_passes_apps_to_run_checks(monkeypatch):
     seen = {}
     monkeypatch.setattr(
         actions.park_checks, "run_checks",
-        lambda root, apps: (seen.update(root=root, apps=apps), [_f(True)])[1],
+        lambda root, apps, *, include_static=True: (
+            seen.update(root=root, apps=apps), [_f(True)])[1],
     )
     con = Console()
     actions.action_doctor(console=con, parc_root=Path("/tmp/fake"),
@@ -156,7 +157,8 @@ def test_doctor_information_finding_is_reported_but_never_a_problem(monkeypatch)
     ✓ vert ni ✗), ne compte pas dans les problèmes (exit 0, « parc sain »)
     et ne déclenche aucun --fix."""
     info = _info("mise à jour disponible : HUB_base aaa1111 → bbb2222")
-    monkeypatch.setattr(actions.park_checks, "run_checks", lambda root, apps: [info])
+    monkeypatch.setattr(actions.park_checks, "run_checks",
+                        lambda root, apps, *, include_static=True: [info])
     apply_mock = mock.Mock(return_value=0)
     monkeypatch.setattr(actions.park_checks, "apply_safe_fixes", apply_mock)
     con = _recording()
@@ -254,3 +256,27 @@ def test_doctor_detached_meta_stays_a_problem(tmp_path):
     assert actions.action_doctor(console=out, parc_root=meta, apps=[]) == 1
     assert "✗ meta.branch — branche courante du méta : HEAD détaché" \
         in out.export_text()
+
+
+# ── Doctor ciblé : --app / --apps-only (plan 2026-12-13) ────────────────────
+
+
+def test_action_doctor_include_static_passthrough(monkeypatch, tmp_path):
+    """include_static est transmis aux DEUX appels run_checks (rapport + verdict post-fix)."""
+    calls: list[dict] = []
+
+    def fake_run_checks(root, apps, *, include_static=True):
+        calls.append({"apps": list(apps), "include_static": include_static})
+        return []
+
+    monkeypatch.setattr(actions.park_checks, "run_checks", fake_run_checks)
+    rc = actions.action_doctor(include_static=False, apps=["x"],
+                               parc_root=tmp_path)
+    assert rc == 0
+    assert calls == [{"apps": ["x"], "include_static": False}]
+
+
+def test_action_doctor_app_inconnue(tmp_path):
+    """--app slug inexistant : finding « dépôt git absent », exit 1, jamais de crash."""
+    rc = actions.action_doctor(apps=["app-inexistante"], parc_root=tmp_path)
+    assert rc == 1
