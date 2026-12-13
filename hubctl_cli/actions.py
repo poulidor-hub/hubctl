@@ -572,7 +572,6 @@ def _ensure_unit(con, nom: str, *, gabarit: Path, rendu: Path, unite: Path,
     source: Path = gabarit
     if not dry_run:
         source = _render_unit(con, gabarit, rendu) or gabarit
-        print(f'DEBUG ensure_unit: source={source} existe={source.exists()}')
         # Le repli (gabarit brut) contient des placeholders : ne JAMAIS poser
         # une unit cassée — rappel manuel à la place (jamais fatal).
         import re as _re
