@@ -1,3 +1,27 @@
+## [0.34.1] - 13 décembre 2026
+
+### ⚡ Images attendues d'une app : lues RÉSOLUES par compose (config)
+
+- `_app_build_images` lisait la clé `image:` du compose **brut** du work
+  space : un `${APP_SLUG:-mon-app}-api` passait littéral à
+  `docker image inspect` — le démon coupe la référence au premier `:`
+  (repo `${APP_SLUG`) et refuse (« invalid reference format ») →
+  `TxError("image_missing")` : fausse négative du contrôle, l'install ou
+  la mise à jour d'une app échouait ALORS QUE le build avait correctement
+  taggé (constat du 13/12/2026 sur une app du parc au compose à
+  variables ; les composes d'apps récents
+  déclarent `image:` avec variables — la convention « sans image: » n'est
+  plus vraie).
+- Nouveau : les tags attendus viennent de `docker compose config` dans le
+  work space (même moteur que le build, `.env` final lu, lecture pure —
+  jamais le vivant) ; repli best-effort : expansion locale `${VAR}` /
+  `${VAR:-défaut}` depuis le `.env` final si `config` est indisponible ;
+  fallback conventionnel `<projet>-<service>:latest` inchangé.
+- Tests : roundtrip install avec `image:` à variables (résolu + repli),
+  séquences d'appels `docker compose` mises à jour (config après build).
+
+---
+
 ## [0.34.0] - 13 décembre 2026
 
 ### ⚡ Doctor : fetchs apps parallèles + ciblage CLI
