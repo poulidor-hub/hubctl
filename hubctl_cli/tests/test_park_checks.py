@@ -8,6 +8,7 @@ POULIDOR factice contenant HUB_base en submodule, plus des dépôts origin locau
 """
 import os
 import subprocess
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1147,3 +1148,80 @@ class TestToolchain:
         monkeypatch.setattr(park_checks, "check_toolchain", lambda: [finding])
         findings = park_checks.run_checks(tmp_path, apps=[])
         assert finding in findings
+
+
+# ── Doctor parallèle : boucle apps sous ThreadPool borné (plan 2026-12-13) ──
+
+
+def _stub_static_checks(monkeypatch) -> None:
+    """Neutralise les checks statiques (méta/HUB_base/env/toolchain) : focus boucle apps."""
+    monkeypatch.setattr(park_checks, "run_update_prechecks", lambda root: [])
+    monkeypatch.setattr(park_checks, "check_env_applied", lambda root: [])
+    monkeypatch.setattr(park_checks, "check_toolchain", lambda: [])
+
+
+def test_run_checks_parallele_barriere(tmp_path, monkeypatch):
+    """3 apps : chaque check attend sur une barrière de 3 — ne passe que si parallèle."""
+    barrier = threading.Barrier(3, timeout=10)
+
+    def fake_check(app_path):
+        slug = app_path.name
+        barrier.wait()
+        return Finding(check=f"app.{slug}", ok=True, detail="ok")
+
+    monkeypatch.setattr(park_checks, "check_app_repo", fake_check)
+    _stub_static_checks(monkeypatch)
+    findings = park_checks.run_checks(tmp_path, ["a", "b", "c"])
+    assert [f.check for f in findings] == ["app.a", "app.b", "app.c"]
+
+
+def test_run_checks_exception_app_devenue_finding(tmp_path, monkeypatch):
+    """Une app qui lève devient un finding « erreur interne » — les autres continuent."""
+    calls = []
+
+    def boom(app_path):
+        calls.append(app_path.name)
+        if app_path.name == "x":
+            raise RuntimeError("réseau hs")
+        return Finding(check=f"app.{app_path.name}", ok=True, detail="ok")
+
+    monkeypatch.setattr(park_checks, "check_app_repo", boom)
+    _stub_static_checks(monkeypatch)
+    findings = park_checks.run_checks(tmp_path, ["x", "y"])
+    assert sorted(calls) == ["x", "y"]
+    bad = [f for f in findings if f.check == "app.x"]
+    assert len(bad) == 1 and not bad[0].ok
+    assert "erreur interne" in bad[0].detail
+    assert [f for f in findings if f.check == "app.y"] and \
+        [f.ok for f in findings if f.check == "app.y"] == [True]
+
+
+def test_run_checks_apps_only_saute_statiques(tmp_path, monkeypatch):
+    """include_static=False : AUCUN finding statique ; défaut True : comportement actuel."""
+    monkeypatch.setattr(park_checks, "run_update_prechecks",
+                        lambda root: [Finding(check="meta.branch", ok=True, detail="ok")])
+    monkeypatch.setattr(park_checks, "check_env_applied",
+                        lambda root: [Finding(check="hub_base.env_applied", ok=True, detail="ok")])
+    monkeypatch.setattr(park_checks, "check_toolchain",
+                        lambda: [Finding(check="toolchain.compose", ok=True, detail="ok")])
+    monkeypatch.setattr(park_checks, "check_app_repo",
+                        lambda p: Finding(check=f"app.{p.name}", ok=True, detail="ok"))
+    full = park_checks.run_checks(tmp_path, ["a"])
+    assert {f.check for f in full} == {"meta.branch", "hub_base.env_applied",
+                                       "toolchain.compose", "app.a"}
+    apps_only = park_checks.run_checks(tmp_path, ["a"], include_static=False)
+    assert [f.check for f in apps_only] == ["app.a"]
+
+
+def test_doctor_workers_env(monkeypatch):
+    """Cap 8 par défaut, cap bas = n apps, HUBCTL_DOCTOR_WORKERS prioritaire s'il est sain."""
+    monkeypatch.delenv("HUBCTL_DOCTOR_WORKERS", raising=False)
+    assert park_checks._doctor_workers(3) == 3
+    assert park_checks._doctor_workers(40) == 8
+    assert park_checks._doctor_workers(0) == 1
+    monkeypatch.setenv("HUBCTL_DOCTOR_WORKERS", "2")
+    assert park_checks._doctor_workers(10) == 2
+    monkeypatch.setenv("HUBCTL_DOCTOR_WORKERS", "invalide")
+    assert park_checks._doctor_workers(10) == 8
+    monkeypatch.setenv("HUBCTL_DOCTOR_WORKERS", "0")
+    assert park_checks._doctor_workers(10) == 8

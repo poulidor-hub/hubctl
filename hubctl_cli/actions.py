@@ -3616,7 +3616,8 @@ def action_rollback(console, *, target: str, confirm: bool, yes: bool = False,
 
 def action_doctor(console=None, *, fix: bool = False, assume_yes: bool = False,
                   parc_root: Path | None = None,
-                  apps: list[str] | None = None) -> int:
+                  apps: list[str] | None = None,
+                  include_static: bool = True) -> int:
     """Diagnostic des clones du parc (plan unification updates, Task 2).
 
     Rapport `problème → remède` sur le méta, HUB_base et les apps demandées
@@ -3633,7 +3634,7 @@ def action_doctor(console=None, *, fix: bool = False, assume_yes: bool = False,
             if p.is_dir() and (p / ".git").exists()
         ) if apps_dir.is_dir() else []
 
-    findings = park_checks.run_checks(root, apps)
+    findings = park_checks.run_checks(root, apps, include_static=include_static)
     problems = [f for f in findings if not f.ok]
 
     for f in findings:
@@ -3656,7 +3657,8 @@ def action_doctor(console=None, *, fix: bool = False, assume_yes: bool = False,
         applied = park_checks.apply_safe_fixes(
             problems, root, assume_yes=assume_yes, console=con)
         con.print(f"[bold]{applied} remède(s) appliqué(s)[/bold]")
-        remaining = [f for f in park_checks.run_checks(root, apps) if not f.ok]
+        remaining = [f for f in park_checks.run_checks(
+            root, apps, include_static=include_static) if not f.ok]
         if remaining:
             con.print(f"[red]✗ {len(remaining)} problème(s) restant(s)[/red]")
             for f in remaining:

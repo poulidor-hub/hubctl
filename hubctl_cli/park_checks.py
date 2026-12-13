@@ -31,6 +31,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -664,19 +665,47 @@ def run_app_prechecks(app_dir: Path, parc_root: Path) -> list[Finding]:
     return findings
 
 
-def run_checks(parc_root: Path, apps: list[str]) -> list[Finding]:
+def _doctor_workers(n_apps: int) -> int:
+    """Workers du fetch apps doctor : défaut max(1, min(8, n)) — HUBCTL_DOCTOR_WORKERS prioritaire s'il est sain."""
+    default = max(1, min(8, max(0, n_apps)))
+    raw = os.environ.get("HUBCTL_DOCTOR_WORKERS", "")
+    try:
+        v = int(raw)
+    except ValueError:
+        return default
+    return v if v > 0 else default
+
+
+def run_checks(parc_root: Path, apps: list[str],
+               *, include_static: bool = True) -> list[Finding]:
     """Pré-checks complets : méta + HUB_base + configuration en service + toolchain docker + chaque app demandée.
 
     (``check_toolchain`` : plancher compose des builds d'apps fines —
     consommé par ``doctor``, jamais par les pré-checks ``update hub`` qui
     passent par :func:`run_update_prechecks`.)
+
+    ``include_static=False`` : saute les checks statiques (méta/HUB_base/env/
+    toolchain) — le fetch HUB_base coûteux en tête. Boucle apps sous
+    ThreadPool borné (``_doctor_workers``) : ordre de la liste préservé,
+    exception d'un check → finding ``app.<slug>`` « erreur interne ».
     """
     parc_root = Path(parc_root)
-    findings = run_update_prechecks(parc_root)
-    findings += check_env_applied(parc_root)
-    findings += check_toolchain()
-    for slug in apps:
-        findings.append(check_app_repo(parc_root / "APPS" / slug))
+    findings: list[Finding] = []
+    if include_static:
+        findings += run_update_prechecks(parc_root)
+        findings += check_env_applied(parc_root)
+        findings += check_toolchain()
+
+    def _check_app_safe(slug: str) -> Finding:
+        try:
+            return check_app_repo(parc_root / "APPS" / slug)
+        except Exception as e:  # noqa: BLE001 — doctor ne meurt jamais sur une app
+            return Finding(check=f"app.{slug}", ok=False,
+                           detail=f"erreur interne : {e}", remedy=None)
+
+    if apps:
+        with ThreadPoolExecutor(max_workers=_doctor_workers(len(apps))) as pool:
+            findings += list(pool.map(_check_app_safe, apps))
     return findings
 
 
