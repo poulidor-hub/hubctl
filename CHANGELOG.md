@@ -1,3 +1,19 @@
+## [0.34.0] - 13 décembre 2026
+
+### ⚡ Doctor : fetchs apps parallèles + ciblage CLI
+
+- **Parallélisé** : la boucle apps de `doctor` passe sous ThreadPool borné
+  (`_doctor_workers` — défaut `max(1, min(8, n))`, surcharge
+  `HUBCTL_DOCTOR_WORKERS`) : ~40 apps fetchées en ≈10-20 s au lieu de 2-5 min ;
+  pire cas réseau borné à ⌈N/workers⌉ × timeout git. Ordre de sortie inchangé ;
+  l'exception d'un check devient un finding « erreur interne » sans arrêter
+  le doctor.
+- **Ajouté** : ciblage CLI — `doctor --app SLUG` (répétable) et `--apps-only`
+  (saute méta/HUB_base/env/toolchain). `run_checks` gagne `include_static`
+  (défaut inchangé — `repair_engine` et pré-checks non affectés).
+- **Résynchronisé** : `pyproject.toml` resté en 0.33.2 alors que `VERSION`
+  était en 0.33.3 (dérive préexistante).
+
 ## [0.33.3] - 11 décembre 2026
 
 ### ⚡ Overlay HTTPS dans les bascules d'app du moteur (fix port 443)
