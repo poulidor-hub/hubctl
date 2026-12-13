@@ -72,6 +72,7 @@ remplace les fichiers du parc sous les pieds du job.
 import errno
 import json
 import os
+import re
 import shutil
 import time
 from collections.abc import Callable, Iterator
@@ -1371,14 +1372,70 @@ def _app_socle_sha(tx: AppTx, run: Callable[..., engine_proc.CmdResult],
             remedy=f"vérifier le checkout {_SOCLE_DIRNAME} du parc") from error
 
 
-def _app_build_images(tx: AppTx, target_app: Path) -> list[str]:
+def _app_build_images(tx: AppTx, run: Callable[..., engine_proc.CmdResult],
+                      target_app: Path) -> list[str]:
     """Tags qu'attendra le ``up -d`` vivant pour chaque service construit du
-    compose cible : l'``image:`` déclarée, sinon ``<projet>-<service>:latest``
-    (convention du parc : les composes n'en déclarent pas)."""
+    compose cible : l'``image:`` RÉSOLUE par compose lui-même (``docker
+    compose config`` dans le work space — le même moteur que le build expand
+    ``${APP_SLUG:-…}`` et les autres variables depuis le ``.env`` final ;
+    les composes d'apps récents déclarent ``image:`` avec variables, et les
+    littéraux passés à ``docker image inspect`` rendaient un refus daemon
+    « invalid reference format » — fausse négative du contrôle, constat
+    une app du parc au compose à variables du 13/12/2026), sinon
+    ``<projet>-<service>:latest`` (convention
+    du parc : les composes n'en déclarent pas). ``compose config``
+    indisponible ou sortie sans ``image:`` : repli sur l'expansion locale
+    ``${VAR}`` / ``${VAR:-défaut}`` depuis le ``.env`` final du work space,
+    puis sur la valeur brute — jamais une invention."""
     compose_text = _read_or_empty(target_app / _APP_COMPOSE)
-    declared = service_images(compose_text)
+    services = build_services(compose_text)
+    if not services:
+        return []
+    resolved = _resolved_compose_text(tx, run, target_app)
+    declared_raw = service_images(compose_text)
+    if resolved is not None:
+        declared = service_images(resolved)
+    else:
+        try:
+            final_env = env_manager.read_env(target_app / ".env")
+        except (OSError, ValueError):
+            final_env = {}
+        declared = {service: _expand_compose_vars(image, final_env)
+                    for service, image in declared_raw.items()}
     return [declared.get(service) or image_name(tx.project, service)
-            for service in build_services(compose_text)]
+            for service in services]
+
+
+def _resolved_compose_text(tx: AppTx, run: Callable[..., engine_proc.CmdResult],
+                           work_app: Path) -> str | None:
+    """Compose du work space RÉSOLU par compose lui-même (``docker compose
+    -p <projet> config`` — lecture pure, ``.env`` du work space lu, jamais
+    le vivant) ; ``None`` si la commande échoue : le repli (expansion
+    locale) prend le relais, l'échec n'est jamais silencieux — il est
+    journalisé dans ``logs/images.log``."""
+    result = run(["docker", "compose", "-p", tx.project, "config"],
+                 cwd=work_app, log_path=tx.log("images"),
+                 timeout=_DOCKER_READ_TIMEOUT)
+    if result.returncode != 0 or result.timed_out:
+        return None
+    return result.stdout
+
+
+_COMPOSE_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+
+def _expand_compose_vars(text: str, values: dict[str, str]) -> str:
+    """Expand ``${VAR}`` et ``${VAR:-défaut}`` (sous-ensemble compose) depuis
+    ``values`` ; variable absente sans défaut → chaîne vide (sémantique
+    compose). Les autres formes (``$VAR`` sans accolades, ``${VAR:?}``)
+    restent telles quelles : le repli est best-effort, jamais une
+    interpolation inventée."""
+    def replace(match: re.Match) -> str:
+        name, default = match.group(1), match.group(2)
+        if name in values:
+            return values[name]
+        return default if default is not None else ""
+    return _COMPOSE_VAR_RE.sub(replace, text)
 
 
 def _ensure_socle_images(tx: AppTx, run: Callable[..., engine_proc.CmdResult],
@@ -1591,7 +1648,7 @@ def prepare_app(tx: AppTx) -> dict | None:
         # « la bascule ne build pas » est une garantie vérifiée (spéc §7) :
         # les tags qu'attendra le ``up -d`` vivant doivent exister localement —
         # ils sont figés dans le plan, la bascule les revérifie.
-        build_images = _app_build_images(tx, work_app)
+        build_images = _app_build_images(tx, run, work_app)
         _verify_images(tx, build_images, secrets=secrets)
 
         _save(tx, "preparing", step="host_steps")
@@ -3505,7 +3562,7 @@ def prepare_app_install(tx: AppTx) -> dict | None:
         # « la bascule ne build pas » : les tags qu'attendra le ``up -d`` sont
         # vérifiés et figés dans le plan, la bascule les revérifie. Rien
         # n'est encore en service : aucune image à re-marquer.
-        build_images = _app_build_images(tx, work_app)
+        build_images = _app_build_images(tx, run, work_app)
         _verify_images(tx, build_images, secrets=secrets)
 
         _save(tx, "preparing", step="host_steps")
