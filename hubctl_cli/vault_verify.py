@@ -33,14 +33,19 @@ marker, parse du TOC — testable sans docker ni réseau) et l'**orchestration**
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
+import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 from hubctl_cli import hub_state
+from hubctl_cli.vault_manager import _dump_row_counts, _dump_tables
 
 # ── Constantes figées (taxonomie C4 — NE PAS improviser) ──
 
@@ -69,12 +74,10 @@ VERIFY_CONTAINER = "hub-verify-db"
 VERIFY_NETWORK = "hub-verify-net"
 VERIFY_IMAGE = "postgres:16-alpine"
 
-#: Durée du seuil dur db_full : tables ≥ 7 (les 7 tables du dump coffre) et
+#: Seuils durs db_full : tables ≥ 7 (les 7 tables du dump coffre) et
 #: users ≥ 1 (un hub sans user = restore cassé). applications = informationnel.
 MIN_TABLES = 7
 MIN_USERS = 1
-
-_ONCALENDAR_DEFAULT = "Sun *-*-* 03:30"  # cf. packaging/hubctl-verify.timer
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -263,20 +266,20 @@ def write_marker(path: Path, report: dict) -> None:
 
 def parse_pg_restore_list(text: str) -> list[str]:
     """Tables d'une sortie ``pg_restore --list`` (TOC), dans l'ordre du
-    dump : lignes ``<id>; <oid> <oid> TABLE <nom> <owner>`` et TABLE DATA.
-    Commentaires (lignes commençant par ``;`` seul) et autres types
-    (CONSTRAINT, FK, INDEX…) ignorés. Vide si non parsable (binaire,
-    autre format) — l'appelant en déduit un fail."""
+    dump. Format pg 14+ (schéma qualifié) :
+    ``<id>; <oid> <oid> TABLE <schéma> <nom> <owner>`` et
+    ``<id>; <oid> <oid> TABLE DATA <schéma> <nom> <owner>`` — le nom est
+    l'avant-dernier champ. Commentaires (``;`` seul) et autres types
+    (SEQUENCE, CONSTRAINT, FK, INDEX…) ignorés. Vide si non parsable
+    (binaire, autre format) — l'appelant en déduit un fail."""
     names: list[str] = []
     for line in text.splitlines():
         if ";" not in line:
             continue
-        # Format TOC : "5; 1259 16456 TABLE users hubadmin"
-        #              "205; 0 16456 TABLE DATA users hubadmin"
         fields = line.split(";", 1)[1].split()
-        if len(fields) >= 4 and fields[2] == "TABLE":
-            # TABLE DATA : le nom vient après le mot-clé DATA.
-            name = fields[4] if fields[3] == "DATA" else fields[3]
+        if len(fields) >= 5 and fields[2] == "TABLE":
+            # "TABLE public users postgres" / "TABLE DATA public users postgres"
+            name = fields[-2]
             if name and name not in names:
                 names.append(name)
     return names
@@ -289,6 +292,496 @@ def marker_path(parc_root: Path | None = None, pkg_dir: Path | None = None) -> P
 
 
 # ══════════════════════════════════════════════════════════════════
-#  ORCHESTRATION (tâche 2) — décrite ici pour la lisibilité, implémentée
-#  dans le commit suivant : verify_restoration() + commande `vault verify`.
+#  ORCHESTRATION (tâche 2) — déchiffrement, conteneur éphémère, CLI
 # ══════════════════════════════════════════════════════════════════
+
+_AUTO = object()  # sentinelle : résoudre l'id snapshot via la DB (pra_replicate)
+
+_PG_IMAGE_TIMEOUT = 60     # attente initiale : entrypoint postgres alpine
+_DOCKER_ADMIN_TIMEOUT = 30  # rm/network/run : admin docker, hors budget pg
+
+
+def _load_snapshot_crypto(parc_root: Path):
+    """Charge ``HUB_base/hub/app/snapshot_crypto.py`` via importlib : le
+    module est autonome (aucune dépendance à la DB ni au reste de l'app,
+    cf. son en-tête) — hubctl reste un paquet séparé sans copier la crypto.
+    ``cryptography`` est déjà une dépendance hubctl."""
+    import importlib.util
+    path = Path(parc_root) / "HUB_base" / "hub" / "app" / "snapshot_crypto.py"
+    if not path.exists():
+        raise FileNotFoundError(f"snapshot_crypto introuvable : {path}")
+    spec = importlib.util.spec_from_file_location("hub_snapshot_crypto", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _db_snapshot_checksum(snapshot_id: str | None) -> str | None:
+    """Checksum au repos du snapshot depuis ``hub_snapshots.checksum_sha256``
+    (LECTURE SQL SEULE sur hub-db via docker exec psql, pattern
+    pra_replicate — hub-db n'est JAMAIS touché autrement par ce module).
+    None si DB injoignable, ligne absente ou checksum null → étape skipped
+    (pas un échec, cf. taxonomie)."""
+    if not snapshot_id or not re.fullmatch(r"[A-Za-z0-9._-]+", snapshot_id):
+        return None
+    try:
+        r = subprocess.run(
+            ["docker", "exec", "hub-db", "psql", "-U", "hubadmin", "-d", "hub_auth",
+             "-t", "-A", "-c",
+             f"SELECT checksum_sha256 FROM hub_snapshots WHERE snapshot_id = '{snapshot_id}'"],
+            capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    return r.stdout.strip() or None
+
+
+class _Environment(Exception):
+    """Problème d'environnement (docker, timeout, image) → verdict error,
+    distinct d'un problème d'artefact (fail)."""
+
+    def __init__(self, cause: str):
+        super().__init__(cause)
+        self.cause = cause
+
+
+def _docker(*args, timeout: int = _DOCKER_ADMIN_TIMEOUT,
+            input_bytes: bytes | None = None) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["docker", *args], capture_output=True,
+                              timeout=timeout, input=input_bytes)
+    except subprocess.TimeoutExpired as e:
+        raise _Environment("timeout") from e
+    except (OSError, subprocess.SubprocessError) as e:
+        raise _Environment("docker") from e
+
+
+def _docker_usable() -> bool:
+    try:
+        return subprocess.run(["docker", "info"], capture_output=True,
+                              timeout=15).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _container_running() -> bool:
+    try:
+        r = subprocess.run(["docker", "ps", "-a", "--filter",
+                            f"name=^{VERIFY_CONTAINER}$", "-q"],
+                           capture_output=True, timeout=15)
+        return bool(r.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _remove_container() -> None:
+    """Tue le conteneur éphémère dans TOUS les cas (--rm + trap) : un
+    conteneur qui survit à un timeout/crash fuite à 03:30 dimanche
+    (review Focus 1). Best-effort : déjà parti → ignorer."""
+    try:
+        subprocess.run(["docker", "rm", "-f", VERIFY_CONTAINER],
+                       capture_output=True, timeout=_DOCKER_ADMIN_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _step_timeout(payload_len: int, remaining_s: int) -> int:
+    """Timeout d'une étape : proportionnel au volume (pattern
+    ``vault_manager._replay_timeout`` : plancher 30 s pour les petits
+    dumps, ~20 Ko/s conservateur), borné par le budget global restant."""
+    proportional = max(30, payload_len // 20_000)
+    return max(1, min(remaining_s, proportional))
+
+
+def verify_restoration(timeout_s: int = DEFAULT_TIMEOUT_S,
+                       keep_on_failure: bool = False, *,
+                       parc_root: Path | None = None,
+                       snapshots_dir: Path | None = None,
+                       secrets_dir: Path | None = None,
+                       vault_file: Path | None = None,
+                       db_snapshot_id=_AUTO,
+                       workdir: Path | None = None,
+                       on_log: Callable[[str], None] | None = None) -> dict:
+    """Test complet de restaurabilité (snapshot full + dump coffre) dans un
+    conteneur postgres éphémère — JAMAIS hub-db (réseau dédié, --rm).
+
+    Retourne le rapport marker (contrat JSON gelé) ; exit code =
+    ``EXIT_CODES[report["verdict"]]``. ``--keep-on-failure`` conserve le
+    conteneur + ses logs pour debug post-mortem (le run suivant le purge).
+
+    Paramètres injectables (tests) ; en CLI réel, ``db_snapshot_id=_AUTO``
+    résout l'id via lecture SQL seule (pattern pra_replicate).
+    """
+    log = on_log or (lambda _m: None)
+    t0 = time.monotonic()
+    deadline = t0 + max(1, int(timeout_s))
+
+    def remaining() -> int:
+        return max(1, int(deadline - time.monotonic()))
+
+    report = new_report()
+    checks: dict[str, str] = {}
+    steps, durations = report["steps"], report["durations"]
+
+    def record(name: str, status: str, dur: float | None = None) -> None:
+        # Statuts du contrat marker : ok | skipped | fail (l'environnement
+        # cassé s'exprime via verdict=error + cause, jamais un statut improvisé).
+        steps[name] = {"status": status,
+                       "duration_s": None if dur is None else round(dur, 3)}
+        if dur is not None:
+            durations[name] = round(dur, 3)
+        checks[name] = status
+
+    def finalize(verdict: str, cause: str | None) -> dict:
+        report["verdict"], report["cause"] = verdict, cause
+        durations["total_s"] = round(time.monotonic() - t0, 3)
+        try:
+            write_marker(marker_path(), report)
+        except OSError as e:
+            log(f"[verify] ⚠ marker non écrit : {e}")
+        log(f"[verify] verdict {verdict.upper()} (exit {EXIT_CODES[verdict]})"
+            + (f" — {cause}" if cause else ""))
+        return report
+
+    # ── (a) Résolution du dernier snapshot + pré-checks (cœur pur) ──
+    if db_snapshot_id is _AUTO:
+        try:
+            from hubctl_cli import pra_replicate  # lecture SQL seule (hub-db)
+            db_snapshot_id = pra_replicate._db_latest_snapshot_id()
+        except Exception:
+            db_snapshot_id = None
+    plan = build_verify_plan(parc_root=parc_root, snapshots_dir=snapshots_dir,
+                             secrets_dir=secrets_dir, db_snapshot_id=db_snapshot_id,
+                             vault_file=vault_file)
+    report["snapshot_id"] = plan["snapshot_id"]
+    if plan["verdict"]:
+        log(f"[verify] {plan['verdict']} : {plan['cause']}")
+        return finalize(plan["verdict"], plan["cause"])
+    snap: Path = plan["snapshot"]
+    enc = snap
+    log(f"[verify] snapshot: {snap.name} ({plan['enc_size']} o, "
+        f"{plan['age_s']:.0f} s)")
+
+    # ── (b) Environnement ──
+    if not _docker_usable():
+        return finalize("error", "docker")
+    if shutil.which("zstd") is None:
+        return finalize("error", "zstd")
+    if _docker("image", "inspect", VERIFY_IMAGE,
+               timeout=_DOCKER_ADMIN_TIMEOUT).returncode != 0:
+        return finalize("error", "image")
+    root = Path(parc_root) if parc_root is not None else hub_state.PARC_ROOT
+    if workdir is not None:
+        work = Path(workdir)
+    else:
+        # Workspace sous PARC_ROOT, JAMAIS /tmp : PrivateTmp du gabarit
+        # systemd rendrait les binds invisibles au dockerd (spec C4).
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        work = hub_state._runtime_dir("verify") / stamp
+    try:
+        work.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return finalize("error", "disk")
+
+    try:
+        # ── (c) Checksum au repos du .enc (AVANT tout travail lourd) ──
+        t = time.monotonic()
+        digest = _sha256_file(enc)
+        expected = _db_snapshot_checksum(plan["snapshot_id"])
+        if expected is None:
+            record("checksum_enc", "skipped", time.monotonic() - t)
+            log("[verify] checksum .enc : référence indisponible (hub-db "
+                "injoignable ou ligne absente) — étape skipped")
+        elif digest != expected:
+            record("checksum_enc", "fail", time.monotonic() - t)
+            log("[verify] checksum .enc ≠ hub_snapshots.checksum_sha256")
+        else:
+            record("checksum_enc", "ok", time.monotonic() - t)
+        # Checksum du pgdump en clair : jamais persisté à la création
+        # (manifest {} dans snapshot_engine) → skipped documenté + ticket
+        # HUB_base « persistez le checksum du dump à la création ».
+        record("checksum_pgdump", "skipped")
+
+        # ── (d) Déchiffrement du snapshot (module réel HUB_base) ──
+        t = time.monotonic()
+        tar_zst = work / "snapshot.tar.zst"
+        try:
+            crypto = _load_snapshot_crypto(root)
+            crypto.decrypt_snapshot_to_file(
+                enc, tar_zst, secrets_dir=secrets_dir)
+        except FileNotFoundError as e:
+            record("decrypt", "fail", time.monotonic() - t)
+            return finalize("error", "installation")
+        except Exception as e:
+            # SnapshotDecryptError (clé absente / .enc corrompu) → artefact.
+            record("decrypt", "fail", time.monotonic() - t)
+            log(f"[verify] déchiffrement impossible ({type(e).__name__})")
+            return finalize("fail", "artefact")
+        record("decrypt", "ok", time.monotonic() - t)
+
+        # ── (e) Extraction zstd (system-first /usr/bin/zstd) + tar ──
+        t = time.monotonic()
+        tar_path = work / "snapshot.tar"
+        try:
+            r = subprocess.run(["zstd", "-q", "-d", "-f", str(tar_zst),
+                                "-o", str(tar_path)],
+                               capture_output=True, timeout=remaining())
+        except subprocess.TimeoutExpired:
+            record("extract", "fail", time.monotonic() - t)
+            return finalize("error", "timeout")
+        except OSError:
+            record("extract", "fail", time.monotonic() - t)
+            return finalize("error", "zstd")
+        if r.returncode != 0:
+            record("extract", "fail", time.monotonic() - t)
+            return finalize("fail", "artefact")  # .enc tronqué/corrompu
+        tar_zst.unlink(missing_ok=True)  # pic disque : enc + tar (≤ 3× .enc)
+        import tarfile
+        try:
+            with tarfile.open(tar_path, "r:") as tar:
+                # Archive produite par notre snapshot engine (de confiance)
+                # → filter 'tar', miroir restore_snapshot.py.
+                tar.extractall(work, filter="tar")
+        except (tarfile.TarError, OSError):
+            record("extract", "fail", time.monotonic() - t)
+            return finalize("fail", "artefact")
+        tar_path.unlink(missing_ok=True)
+        pgdump = work / "postgres" / "full_dump.pgdump"
+        if not pgdump.exists():
+            record("extract", "fail", time.monotonic() - t)
+            log("[verify] tar sans postgres/full_dump.pgdump")
+            return finalize("fail", "artefact")
+        record("extract", "ok", time.monotonic() - t)
+
+        # ── (f) Dump du coffre : déverrouillage + parse (pur vault_manager) ──
+        t = time.monotonic()
+        from hubctl_cli.coffre import Vault
+        vfile = Path(vault_file) if vault_file is not None else hub_state.vault_path()
+        vault = Vault(vfile)
+        if not vault.unlock_stored():
+            record("dump_coffre_parse", "fail", time.monotonic() - t)
+            log("[verify] coffre indéchiffrable (clé locale absente/invalide)")
+            return finalize("fail", "artefact")
+        sql = vault.get_file(VAULT_DUMP_RELPATH)
+        if not sql:
+            record("dump_coffre_parse", "fail", time.monotonic() - t)
+            log(f"[verify] dump coffre absent ({VAULT_DUMP_RELPATH})")
+            return finalize("fail", "artefact")
+        vault_tables = _dump_tables(sql)
+        expected_counts = _dump_row_counts(sql)
+        if not vault_tables:
+            record("dump_coffre_parse", "fail", time.monotonic() - t)
+            log("[verify] dump coffre non parsable (pas un pg_dump --inserts)")
+            return finalize("fail", "artefact")
+        record("dump_coffre_parse", "ok", time.monotonic() - t)
+
+        # ── (g) Conteneur éphémère (--rm, réseau dédié, JAMAIS hub-db) ──
+        t = time.monotonic()
+        _remove_container()  # reste d'un run précédent (keep-on-failure)
+        if _docker("network", "inspect", VERIFY_NETWORK).returncode != 0:
+            _docker("network", "create", VERIFY_NETWORK)
+        run = _docker("run", "-d", "--rm", "--name", VERIFY_CONTAINER,
+                      "--network", VERIFY_NETWORK,
+                      "-v", f"{work.resolve()}:/verify:ro",
+                      "-e", "POSTGRES_HOST_AUTH_METHOD=trust", VERIFY_IMAGE,
+                      timeout=remaining())
+        if run.returncode != 0:
+            record("container", "fail", time.monotonic() - t)
+            log(f"[verify] docker run en échec : "
+                f"{run.stderr.decode(errors='replace')[:200]}")
+            return finalize("error", "docker")
+
+        def pg(*args, exec_timeout: int | None = None,
+               input_bytes: bytes | None = None) -> subprocess.CompletedProcess:
+            # -i requis dès qu'on écrit sur stdin (sinon psql lit EOF
+            # immédiatement : replay silencieusement VIDE — miroir
+            # vault_manager._restore_db qui utilise docker exec -i).
+            prefix = ("exec", "-i", VERIFY_CONTAINER) if input_bytes is not None \
+                else ("exec", VERIFY_CONTAINER)
+            return _docker(*prefix, *args,
+                           timeout=exec_timeout or remaining(),
+                           input_bytes=input_bytes)
+
+        ready = False
+        # Prêt = une vraie requête psql passe DEUX FOIS à ~2 s d'écart :
+        # un simple SELECT (comme pg_isready) peut répondre pendant le
+        # serveur temporaire de l'entrypoint postgres (race constatée,
+        # notamment machine chargée), qui s'arrête juste avant le démarrage
+        # du serveur final.
+        wait_deadline = min(deadline, time.monotonic() + _PG_IMAGE_TIMEOUT)
+
+        def _pg_answers() -> bool:
+            r = pg("psql", "-U", "postgres", "-d", "postgres",
+                   "-t", "-A", "-c", "SELECT 1")
+            return r.returncode == 0 \
+                and r.stdout.decode(errors="replace").strip() == "1"
+
+        while time.monotonic() < wait_deadline:
+            if _pg_answers():
+                time.sleep(2)
+                if time.monotonic() < wait_deadline and _pg_answers():
+                    ready = True
+                    break
+            time.sleep(1)
+        if not ready:
+            record("container", "fail", time.monotonic() - t)
+            return finalize("error", "timeout")
+        for db in ("db_full", "db_coffre"):
+            created = False
+            create_deadline = min(deadline, time.monotonic() + 30)
+            while time.monotonic() < create_deadline:
+                if pg("psql", "-U", "postgres", "-d", "postgres",
+                      "-c", f"CREATE DATABASE {db}").returncode == 0:
+                    created = True
+                    break
+                time.sleep(1)  # résidu de course entrypoint (jamais vu après ready)
+            if not created:
+                record("container", "fail", time.monotonic() - t)
+                return finalize("error", "timeout")
+        record("container", "ok", time.monotonic() - t)
+
+        # ── (h) Restore FULL du snapshot (exit ≤ 1 toléré, > 1 = échec) ──
+        t = time.monotonic()
+        r = pg("pg_restore", "-U", "postgres", "-d", "db_full",
+               "--clean", "--if-exists", "--no-owner", "--no-acl",
+               "/verify/postgres/full_dump.pgdump",
+               exec_timeout=_step_timeout(pgdump.stat().st_size, remaining()))
+        if r.returncode > 1:
+            record("restore_full", "fail", time.monotonic() - t)
+            log(f"[verify] pg_restore full en échec (code {r.returncode}) : "
+                f"{r.stderr.decode(errors='replace')[:200]}")
+            return finalize("fail", "artefact")
+        record("restore_full", "ok", time.monotonic() - t)
+
+        # ── (i) TOC : couvre au moins les tables du dump coffre ──
+        t = time.monotonic()
+        r = pg("pg_restore", "--list", "/verify/postgres/full_dump.pgdump",
+               exec_timeout=_step_timeout(pgdump.stat().st_size, remaining()))
+        toc = parse_pg_restore_list(r.stdout.decode(errors="replace")) \
+            if r.returncode == 0 else []
+        if not set(vault_tables).issubset(set(toc)):
+            record("toc_coffre_tables", "fail", time.monotonic() - t)
+            log("[verify] TOC du dump full sans les tables du dump coffre "
+                f"(manquantes: {sorted(set(vault_tables) - set(toc))})")
+            return finalize("fail", "artefact")
+        record("toc_coffre_tables", "ok", time.monotonic() - t)
+
+        # ── (j) Seuils db_full : tables ≥ 7 ET users ≥ 1 (seuls seuils durs ;
+        # applications = informationnel — un parc sans app est légitime) ──
+        t = time.monotonic()
+        def count(db: str, query: str) -> int | None:
+            r = pg("psql", "-U", "postgres", "-d", db, "-t", "-A", "-c", query)
+            try:
+                return int(r.stdout.strip()) if r.returncode == 0 else None
+            except ValueError:
+                return None
+        n_tables = count("db_full",
+                         "SELECT count(*) FROM information_schema.tables "
+                         "WHERE table_schema = 'public'")
+        n_users = count("db_full", "SELECT count(*) FROM users")
+        n_apps = count("db_full", "SELECT count(*) FROM applications")
+        report["db_full"] = {"tables": n_tables, "users": n_users,
+                             "applications": n_apps}
+        if n_tables is None or n_users is None or n_tables < MIN_TABLES \
+                or n_users < MIN_USERS:
+            record("db_full_checks", "fail", time.monotonic() - t)
+            log(f"[verify] db_full sous les seuils (tables={n_tables}, "
+                f"users={n_users})")
+            return finalize("fail", "artefact")
+        record("db_full_checks", "ok", time.monotonic() - t)
+
+        # ── (k) Coffre : schéma-seul puis replay data-only ON_ERROR_STOP=1 ──
+        t = time.monotonic()
+        r = pg("pg_restore", "-U", "postgres", "-d", "db_coffre",
+               "--schema-only", "--no-owner", "--no-acl",
+               "/verify/postgres/full_dump.pgdump",
+               exec_timeout=_step_timeout(pgdump.stat().st_size, remaining()))
+        if r.returncode != 0:
+            record("schema_coffre", "fail", time.monotonic() - t)
+            log(f"[verify] schéma db_coffre en échec : "
+                f"{r.stderr.decode(errors='replace')[:200]}")
+            return finalize("fail", "artefact")
+        record("schema_coffre", "ok", time.monotonic() - t)
+
+        t = time.monotonic()
+        r = pg("psql", "-U", "postgres", "-d", "db_coffre",
+               "-v", "ON_ERROR_STOP=1",
+               exec_timeout=_step_timeout(len(sql), remaining()),
+               input_bytes=sql)
+        if r.returncode != 0:
+            record("replay_coffre", "fail", time.monotonic() - t)
+            log(f"[verify] replay data-only en échec (ON_ERROR_STOP) : "
+                f"{r.stderr.decode(errors='replace')[:200]}")
+            return finalize("fail", "artefact")
+        record("replay_coffre", "ok", time.monotonic() - t)
+
+        # ── (l) Row counts : post-replay == dump coffre (issue Hubctl#1) ──
+        t = time.monotonic()
+        select = " UNION ALL ".join(
+            f"SELECT '{tb}', count(*) FROM {tb}" for tb in expected_counts)
+        actual: dict[str, int] = {}
+        r = pg("psql", "-U", "postgres", "-d", "db_coffre",
+               "-v", "ON_ERROR_STOP=1", "-t", "-A", "-F", "|", "-c", select,
+               exec_timeout=_step_timeout(len(sql), remaining()))
+        for line in r.stdout.decode(errors="replace").splitlines():
+            name, sep, n = line.partition("|")
+            if sep:
+                try:
+                    actual[name.strip()] = int(n.strip())
+                except ValueError:
+                    pass
+        status = row_counts_check(expected_counts, actual) \
+            if r.returncode == 0 else "fail"
+        record("counts_coffre", status, time.monotonic() - t)
+        if status != "ok":
+            log("[verify] counts post-replay ≠ dump coffre")
+            return finalize("fail", "artefact")
+
+        return finalize(evaluate_checks(checks), None)
+
+    except _Environment as e:
+        return finalize("error", e.cause)
+    finally:
+        # ── Trap garanti : le conteneur meurt même sur timeout/crash ──
+        if keep_on_failure:
+            if _container_running():
+                log(f"[verify] conteneur conservé (--keep-on-failure) : "
+                    f"docker logs {VERIFY_CONTAINER} ; le détruire avec "
+                    f"docker rm -f {VERIFY_CONTAINER} (purgé au prochain run)")
+        else:
+            _remove_container()
+
+
+def run_cli(timeout_s: int = DEFAULT_TIMEOUT_S, keep_on_failure: bool = False,
+            as_json: bool = False) -> int:
+    """Point d'entrée ``hubctl vault verify`` : orchestre, affiche la
+    progression et retourne l'exit code de la taxonomie (0/1/2).
+
+    Jamais de prompt : le coffre est déverrouillé par la clé locale
+    seulement (``unlock_stored``) — absente = verdict fail/artefact. Un
+    timer hebdomadaire à 03:30 ne doit jamais attendre une saisie.
+    """
+    def log(message: str) -> None:
+        print(message, flush=True)
+
+    log("[verify] test de restaurabilité — snapshot full + dump coffre "
+        "dans un conteneur postgres éphémère (hub-db jamais touché)")
+    try:
+        report = verify_restoration(timeout_s=timeout_s,
+                                    keep_on_failure=keep_on_failure,
+                                    on_log=log)
+    except Exception as e:  # filet final : jamais de traceback brut au timer
+        log(f"[verify] ⚠ erreur inattendue : {type(e).__name__}")
+        return EXIT_CODES["error"]
+    if as_json:
+        print(json.dumps(report, indent=2))
+    return EXIT_CODES[report["verdict"]]

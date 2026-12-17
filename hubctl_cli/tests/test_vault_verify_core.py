@@ -268,11 +268,12 @@ _TOC = """\
 ;
 ; Archive created at 2026-12-17 03:30:00
 ;
-5; 1259 16456 TABLE users hubadmin
-10; 1259 16460 TABLE applications hubadmin
-205; 0 16456 TABLE DATA users hubadmin
-210; 0 16460 TABLE DATA applications hubadmin
-4001; 0 0 FK CONSTRAINT fk_app_user hubadmin
+5; 1259 16456 TABLE public users hubadmin
+6; 1259 16457 SEQUENCE public users_id_seq hubadmin
+10; 1259 16460 TABLE public applications hubadmin
+205; 0 16456 TABLE DATA public users hubadmin
+210; 0 16460 TABLE DATA public applications hubadmin
+4001; 2606 16499 CONSTRAINT public users users_pkey hubadmin
 ;
 """
 
@@ -295,7 +296,51 @@ def test_parse_pg_restore_list_contient_au_moins_les_tables_coffre():
     vault_tables = ["users", "applications", "service_accounts",
                     "service_account_app_access", "app_settings",
                     "user_app_roles", "schema_migrations"]
-    toc_lines = [f"{i}; 1259 16{i} TABLE {t} hubadmin" for i, t in enumerate(vault_tables)]
-    toc_lines += [f"{i}; 0 16{i} TABLE DATA {t} hubadmin" for i, t in enumerate(vault_tables)]
+    toc_lines = [f"{i}; 1259 16{i} TABLE public {t} hubadmin"
+                 for i, t in enumerate(vault_tables)]
+    toc_lines += [f"{i}; 0 16{i} TABLE DATA public {t} hubadmin"
+                  for i, t in enumerate(vault_tables)]
     parsed = parse_pg_restore_list("\n".join(toc_lines))
     assert set(vault_tables).issubset(set(parsed))
+
+
+# ── _db_snapshot_checksum : sanitisation + lecture SQL seule ──
+
+def test_db_snapshot_checksum_id_invalide_ne_execunte_jamais_docker(monkeypatch):
+    """L'id vient d'un NOM DE FICHIER : tout caractère hors
+    [A-Za-z0-9._-]+ → None sans AUCUN appel docker (pas d'injection SQL)."""
+    import subprocess as _sp
+    calls: list = []
+    monkeypatch.setattr(vault_verify.subprocess, "run",
+                        lambda *a, **k: calls.append(a))
+    assert vault_verify._db_snapshot_checksum("abc'; DROP TABLE hub_snapshots; --") is None
+    assert vault_verify._db_snapshot_checksum("") is None
+    assert vault_verify._db_snapshot_checksum(None) is None
+    assert calls == []
+
+
+def test_db_snapshot_checksum_lecture_sql_seule_hub_db(monkeypatch):
+    import subprocess as _sp
+    seen: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        return _sp.CompletedProcess(cmd, 0, stdout="deadbeef\n", stderr="")
+
+    monkeypatch.setattr(vault_verify.subprocess, "run", fake_run)
+    assert vault_verify._db_snapshot_checksum("uuid-valide") == "deadbeef"
+    cmd = seen["cmd"]
+    assert cmd[:3] == ["docker", "exec", "hub-db"]  # lecture SQL SEULE (pattern pra_replicate)
+    assert "-c" in cmd and any("SELECT checksum_sha256" in c for c in cmd)
+
+
+def test_db_snapshot_checksum_db_ko_ou_ligne_absente(monkeypatch):
+    """DB injoignable (rc≠0) / stdout vide → None : l'étape sera skipped,
+    jamais un fail (taxonomie)."""
+    import subprocess as _sp
+    monkeypatch.setattr(vault_verify.subprocess, "run",
+                        lambda cmd, **k: _sp.CompletedProcess(cmd, 1, stdout="", stderr="err"))
+    assert vault_verify._db_snapshot_checksum("uuid") is None
+    monkeypatch.setattr(vault_verify.subprocess, "run",
+                        lambda cmd, **k: _sp.CompletedProcess(cmd, 0, stdout="", stderr=""))
+    assert vault_verify._db_snapshot_checksum("uuid") is None

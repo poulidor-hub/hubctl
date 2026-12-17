@@ -10,3 +10,4 @@ __pycache__/
 .worktrees/
 packaging/.rendered/
 *.egg-info/
+verify/
