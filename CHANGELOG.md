@@ -1,3 +1,34 @@
+## [0.34.3] - 17 décembre 2026
+
+### ⚡ pra-restore résistant à l'expiration du token admin (chantier 2 : tokens courts)
+
+- Le Hub passe son access token parc de 480 à **15 min** (chantier 2) : le
+  pra-restore ne faisait QU'UN login et réutilisait le token sur toute la
+  séquence de restores (300 s de timeout chacun) — tout PRA dépassant le TTL
+  cassait en 401, la réinjection des données des apps restantes était
+  silencieusement perdue (statut « ⚠ rebuild ok, réinjection échouée »).
+- Nouveau : `_AdminSession` (`hubctl_cli/pra_restore.py`, miroir de
+  `_HubAdminSession` d'actions.py) — re-login transparent avant chaque
+  réinjection si le token est absent, expiré ou à moins de 60 s de
+  l'expiration (marge `TOKEN_MARGIN_S`), et re-login sur 401 avec retry
+  UNIQUE par appel API (un 401 persistant reste une vraie erreur d'auth :
+  l'app est déclarée échouée, la séquence continue, jamais de boucle).
+  Le mot de passe reste en mémoire seulement, jamais en argv ni journalisé.
+- Fallback durci : `expires_at` absent ou illisible du payload de login →
+  expiration 0.0, token présumé DÉJÀ COURT (re-login au prochain ensure).
+  Appliqué au login pra-restore ET à `_hub_admin_login` d'actions.py, qui
+  inventait `time.time() + 3600` (8 h de confiance sur un token peut-être
+  à 15 min).
+- Gabarit `hubctl init` : `ACCESS_TOKEN_EXPIRE_MINUTES=480` → `15` — les
+  nouveaux parcs naissent avec le TTL cible du chantier 2.
+- Tests : nouveau `hubctl_cli/tests/test_pra_restore_auth.py` (7 tests :
+  poursuite après 401 + re-login, expires_at absent traité comme court,
+  marge 60 s, retry unique puis abandon, chemin nominal sans re-login
+  superflu, contrat 401 → `_TokenExpired`, fallback 0.0) ; 2 tests
+  `test_pra_restore.py` adaptés au nouveau contrat `admin_login ->
+  (token, expires)`. TDD rouge (7/7 fail) → vert (67/67) ; suite complète
+  du repo en non-régression.
+
 ## [0.34.2] - 13 décembre 2026
 
 ### ⚡ Retrait du print DEBUG résiduel dans `_ensure_unit`
