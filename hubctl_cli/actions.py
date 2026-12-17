@@ -161,8 +161,9 @@ POSTGRES_DB=hub_auth
 DATABASE_URL=postgresql+asyncpg://hubadmin:{pwd}@db:5432/hub_auth
 JWT_ALGORITHM=RS256
 APP_ENV=production
-# 8h (LAN) — revenir à 30 si exposition externe
-ACCESS_TOKEN_EXPIRE_MINUTES=480
+# 15 min (chantier 2 : tokens courts) — élargir seulement si exposition
+# externe maîtrisée
+ACCESS_TOKEN_EXPIRE_MINUTES=15
 
 # Admin par défaut
 ADMIN_USERNAME=admin
@@ -1603,8 +1604,8 @@ def _hub_admin_login(username: str, password: str) -> tuple[int, str | None, flo
     token = data.get("access_token") if status == 200 and isinstance(data, dict) else None
     if not isinstance(token, str) or not token:
         return status, None, 0.0
-    expires = time.time() + 3600
-    try:
+    expires = 0.0   # expires_at absent/illisible → token présumé DÉJÀ COURT :
+    try:            # re-login au prochain ensure (chantier 2, tokens 15 min)
         expires = datetime.datetime.fromisoformat(
             str(data.get("expires_at")).replace("Z", "+00:00")).timestamp()
     except (TypeError, ValueError):
