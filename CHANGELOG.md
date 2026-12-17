@@ -1,3 +1,75 @@
+## [0.35.0] - 17 décembre 2026
+
+### 🧪 Test automatisé de restaurabilité des sauvegardes (chantier C4)
+
+- Nouveau : `hubctl vault verify` — teste, une fois par semaine, que les
+  sauvegardes sont RESTORABLES (pas seulement présentes) : le dernier
+  snapshot full (`snapshot_<id>.tar.zst.enc`) ET le dump data-only du
+  coffre sont rejoués dans un conteneur postgres **éphémère** (`--rm`,
+  réseau dédié `hub-verify-net`, image `postgres:16-alpine`) — **jamais
+  hub-db**, aucun contact avec le disque live hors le marker.
+- Déroulé : pré-checks (disque libre sous PARC_ROOT ≥ 3× taille du `.enc`,
+  garde fraîcheur snapshot < 120 s → `skipped/écriture en cours`), checksum
+  sha256 du `.enc` vs `hub_snapshots.checksum_sha256` (lecture SQL seule sur
+  hub-db, pattern pra_replicate ; DB injoignable → étape skipped),
+  déchiffrement snapshot (module réel `snapshot_crypto` de HUB_base chargé
+  via importlib), extraction zstd system-first (`/usr/bin/zstd`, aucune
+  dépendance python ajoutée), `pg_restore --clean --if-exists --no-owner
+  --no-acl` (exit >1 = échec) dans `db_full` (seuils durs : tables ≥ 7 ET
+  users ≥ 1 ; `applications` informationnel — un parc sans app est
+  légitime), TOC couvrant au moins les tables du dump coffre (référence
+  auto-actualisée, pas de liste en dur), puis coffre : schéma-seul +
+  replay data-only `ON_ERROR_STOP=1` + row counts == `_dump_row_counts`
+  (réutilise `vault_manager`, issue Hubctl#1 : un restore partiel n'est
+  jamais un succès silencieux).
+- Taxonomie figée : verdict `pass|fail|error|skipped` → exit 0/1/2/0.
+  `fail` = artefact (clé absente incluse, dump non parsable, replay cassé,
+  counts divergents) ; `error` = environnement (docker injoignable, disque
+  insuffisant, timeout) ; `skipped` = snapshot en cours d'écriture.
+- Budget : `--timeout` défaut 1800 s (snapshot réel ≈ 3,5 Go chiffrés),
+  timeouts d'étapes proportionnels au volume (pattern `_replay_timeout`),
+  workspace temporaire sous PARC_ROOT (jamais /tmp : PrivateTmp du gabarit
+  systemd rendrait les binds invisibles au dockerd), nettoyage garanti
+  (`--rm` + trap même sur timeout — un conteneur qui survit à 03:30
+  dimanche fuite). `--keep-on-failure` conserve le conteneur pour debug
+  post-mortem (purgé au run suivant) ; `--json` affiche le marker.
+- Nouveau marker `hubctl_cli/vault/last_verify.json` (contrat JSON gelé :
+  date, verdict, cause, snapshot_id, steps ok|skipped|fail + durées réelles
+  pour recalibrer, db_full tables/users/applications) — aucune valeur de
+  clé/passphrase n'y transite ; `hubctl vault status` affiche désormais
+  « dernier test restaurabilité : PASS/FAIL/ERROR/SKIPPED (date) » ou
+  « jamais exécuté ».
+- Packaging : `hubctl-verify.timer` + `hubctl-verify.service` (gabarits
+  `@VERIFY_ONCALENDAR@` défaut `Sun *-*-* 03:30`, surcharge .env parc
+  `VERIFY_TIMER_ONELINER`) — miroir exact du repair (durcissement systemd
+  identique + `After=docker.service`), rendu/install idempotents par le
+  même chemin (`hubctl init`/`update` → `_ensure_verify_service` +
+  `_ensure_verify_timer`). Persistent=true : cycle rattrapé au boot.
+  Jamais de prompt dans ce chemin (timer sans TTY) : clé du coffre absente
+  = verdict fail, exit 1.
+- Détection robuste du conteneur postgres jetable : une vraie requête psql
+  doit passer DEUX FOIS à ~2 s d'écart (un simple SELECT — comme
+  `pg_isready` — peut répondre pendant le serveur temporaire de
+  l'entrypoint, qui s'arrête juste avant le serveur final ; race constatée
+  machine chargée) ; CREATE DATABASE avec retries bornés.
+- Tests : nouveau `hubctl_cli/tests/test_vault_verify_core.py` (19 tests
+  cœur pur : fraîcheur 120 s → skipped, disque → error/disk, clé coffre
+  absente → fail, contrat marker gelé, counts divergents, parse du TOC
+  `pg_restore --list` schéma-qualifié pg 14+) ;
+  `test_vault_verify_docker.py` (3 tests d'intégration marqués `docker`,
+  sautés si docker/zstd absent — convention repo) : chaîne complète pass
+  sur un mini dump custom réel (DB jetable `hub-verify-fixture`,
+  `pg_dump -Fc` + data-only, snapshot chiffré via le module réel
+  snapshot_crypto avec paire RSA de fixture), détection de la dérive de
+  schéma (INSERT colonne fantôme → fail via ON_ERROR_STOP), mort garantie
+  du conteneur après timeout ; `test_packaging_verify.py` (15 tests
+  contrat gabarits + rendu + wiring bootstrap + ligne vault status) ;
+  `test_main.py` +3 (dispatch verify sans déverrouillage interactif) ;
+  `test_vault_verify_core.py` +3 (sanitisation id snapshot sans aucun appel
+  docker, shape lecture SQL seule hub-db, DB ko/ligne absente → skipped).
+  TDD rouge → vert, suite complète du repo en non-régression
+  (1953 passed / 7 skipped / 0 failed).
+
 ## [0.34.3] - 17 décembre 2026
 
 ### ⚡ pra-restore résistant à l'expiration du token admin (chantier 2 : tokens courts)

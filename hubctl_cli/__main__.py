@@ -858,6 +858,9 @@ def _run(args) -> int:
                         console.print(f"  • {target}")
                 else:
                     console.print("[green]Aucune divergence.[/green]")
+                # Chantier C4 : dernier test de restaurabilité (marker verify)
+                from hubctl_cli.vault_manager import last_verify_summary
+                console.print(f"[dim]{last_verify_summary()}[/dim]")
                 return 0
 
             elif args.vault_action == "export":

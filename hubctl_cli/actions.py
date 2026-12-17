@@ -479,6 +479,8 @@ _ATELIER_UNIT = Path("/etc/systemd/system/hubctl-atelier.service")
 _UPDATE_UNIT = Path("/etc/systemd/system/hubctl-update.service")
 _REPAIR_UNIT = Path("/etc/systemd/system/hubctl-repair.service")
 _REPAIR_TIMER = Path("/etc/systemd/system/hubctl-repair.timer")
+_VERIFY_UNIT = Path("/etc/systemd/system/hubctl-verify.service")
+_VERIFY_TIMER = Path("/etc/systemd/system/hubctl-verify.timer")
 # Gabarits (placeholders @REAL_USER@/@PARC_ROOT@) et fichiers RENDUS
 # persistants (substitution faite à l'installation, cf. _render_unit) — le
 # rendu vit dans le dépôt (gitigné) pour que les commandes de repli manuel
@@ -492,6 +494,10 @@ _REPAIR_UNIT_GABARIT = _PACKAGING_DIR / "hubctl-repair.service"
 _REPAIR_UNIT_RENDERED = _PACKAGING_DIR / ".rendered" / "hubctl-repair.service"
 _REPAIR_TIMER_GABARIT = _PACKAGING_DIR / "hubctl-repair.timer"
 _REPAIR_TIMER_RENDERED = _PACKAGING_DIR / ".rendered" / "hubctl-repair.timer"
+_VERIFY_UNIT_GABARIT = _PACKAGING_DIR / "hubctl-verify.service"
+_VERIFY_UNIT_RENDERED = _PACKAGING_DIR / ".rendered" / "hubctl-verify.service"
+_VERIFY_TIMER_GABARIT = _PACKAGING_DIR / "hubctl-verify.timer"
+_VERIFY_TIMER_RENDERED = _PACKAGING_DIR / ".rendered" / "hubctl-verify.timer"
 
 
 def _atelier_user() -> str:
@@ -506,9 +512,17 @@ def _repair_oncalendar() -> str:
     return _read_hub_env_value("REPAIR_TIMER_ONELINER", "*-*-* 04:30:00") or "*-*-* 04:30:00"
 
 
+def _verify_oncalendar() -> str:
+    """Horaire du test de restaurabilité : surcharge .env parc
+    VERIFY_TIMER_ONELINER, défaut dimanche 03:30 (chantier C4 — avant le
+    repair quotidien de 04:30, jamais collé au snapshot nocturne)."""
+    return _read_hub_env_value("VERIFY_TIMER_ONELINER", "Sun *-*-* 03:30") or "Sun *-*-* 03:30"
+
+
 def _render_unit(con, gabarit: Path, rendered: Path) -> Path | None:
-    """Rend une unit (atelier, update, repair) : substitue @REAL_USER@/
-    @PARC_ROOT@/@DOCKER_GATEWAY@/@REPAIR_ONCALENDAR@ dans le gabarit.
+    """Rend une unit (atelier, update, repair, verify) : substitue @REAL_USER@/
+    @PARC_ROOT@/@DOCKER_GATEWAY@/@REPAIR_ONCALENDAR@/@VERIFY_ONCALENDAR@ dans
+    le gabarit.
 
     Le gabarit ne porte aucun utilisateur, chemin ni IP en dur (hôtes
     variés) ; la substitution se fait à l'installation et écrit un fichier
@@ -525,7 +539,8 @@ def _render_unit(con, gabarit: Path, rendered: Path) -> Path | None:
         text = (text.replace("@REAL_USER@", _atelier_user())
                     .replace("@PARC_ROOT@", str(hub_state.PARC_ROOT.resolve()))
                     .replace("@DOCKER_GATEWAY@", docker0_gateway(con))
-                    .replace("@REPAIR_ONCALENDAR@", _repair_oncalendar()))
+                    .replace("@REPAIR_ONCALENDAR@", _repair_oncalendar())
+                    .replace("@VERIFY_ONCALENDAR@", _verify_oncalendar()))
         rendered.parent.mkdir(parents=True, exist_ok=True)
         rendered.write_text(text, encoding="utf-8")
         return rendered
@@ -768,6 +783,29 @@ def _ensure_repair_timer(console, dry_run: bool = False) -> None:
                  dry_run=dry_run)
 
 
+def _ensure_verify_service(console, dry_run: bool = False) -> None:
+    """Test de restaurabilité hebdo (chantier C4) : unit one-shot
+    hubctl-verify.service. Déclenchée par hubctl-verify.timer (dimanche
+    03:30). Miroir du repair : même contrat « jamais fatal » — sans TTY ou
+    en cas d'échec sudo, les commandes sont rappelées à la main.
+    """
+    _ensure_unit(console, "verify",
+                 gabarit=_VERIFY_UNIT_GABARIT,
+                 rendu=_VERIFY_UNIT_RENDERED,
+                 unite=_VERIFY_UNIT,
+                 dry_run=dry_run)
+
+
+def _ensure_verify_timer(console, dry_run: bool = False) -> None:
+    """Planification hebdo du test de restaurabilité
+    (hubctl-verify.timer, dimanche 03:30 — miroir du repair timer)."""
+    _ensure_unit(console, "verify.timer",
+                 gabarit=_VERIFY_TIMER_GABARIT,
+                 rendu=_VERIFY_TIMER_RENDERED,
+                 unite=_VERIFY_TIMER,
+                 dry_run=dry_run)
+
+
 def _summary_urls(host_ip: str) -> list[tuple[str, str]]:
     """Lignes d'accès du résumé post-init, avec les ports réels du .env."""
     front = _read_hub_env_value("HUB_FRONTEND_PORT", "80")
@@ -927,11 +965,13 @@ def action_bootstrap(console, *, force: bool = False, dry_run: bool = False) -> 
     if not dry_run:
         _install_shell_marker(con)
 
-    # ── 6c. Services hôtes hubctl-atelier + hubctl-update + repair (ensure) ──
+    # ── 6c. Services hôtes hubctl-atelier + hubctl-update + repair + verify (ensure) ──
     _ensure_atelier_service(con, dry_run=dry_run)
     _ensure_update_service(con, dry_run=dry_run)
     _ensure_repair_service(con, dry_run=dry_run)
     _ensure_repair_timer(con, dry_run=dry_run)
+    _ensure_verify_service(con, dry_run=dry_run)
+    _ensure_verify_timer(con, dry_run=dry_run)
 
     # ── 7. Résumé ──
     admin_username = credentials["admin_username"]

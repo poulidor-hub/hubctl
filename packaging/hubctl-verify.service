@@ -1,0 +1,68 @@
+# hubctl-verify.service — test automatisé de restaurabilité des sauvegardes
+# (one-shot hebdomadaire, chantier C4).
+#
+# GABARIT : les valeurs entre arobases (utilisateur, chemin du parc) sont des
+# placeholders substitués à l'installation (fichier rendu dans
+# packaging/.rendered/) — ne PAS copier ce fichier tel quel dans
+# /etc/systemd/system : unit non démarrable (utilisateur/chemins absents).
+#
+# Déclenché par hubctl-verify.timer (dimanche 03:30, Persistent=true) ;
+# lançable à la main (`hubctl vault verify`, options --timeout
+# --keep-on-failure --json). Vérifie, dans un conteneur postgres ÉPHÉMÈRE
+# (réseau dédié, --rm, JAMAIS hub-db), que le dernier snapshot full se
+# restore et que le dump du coffre se rejoue : verdict pass/fail/error/
+# skipped, marker hubctl_cli/vault/last_verify.json, ligne dans
+# `hubctl vault status`. Jamais de prompt : le coffre est déverrouillé par
+# la clé locale (unlock_stored) — absente = verdict fail, exit 1.
+#
+# L'unit écrit dans le parc (workspace verify sous PARC_ROOT — JAMAIS /tmp :
+# PrivateTmp rendrait les binds docker invisibles au dockerd ; marker sous
+# hubctl_cli/vault/) — d'où ReadWritePaths=@PARC_ROOT@ ; ~/.config/hubctl en
+# ouverture d'écriture explicite (ProtectHome=read-only), miroir du repair.
+# Le venv hubctl_cli/.venv doit exister AVANT l'activation (créé par
+# n'importe quel lancement de ./hubctl — l'unit ne peut pas le construire).
+#
+# Installation et activation :
+#   cp packaging/.rendered/hubctl-verify.service /etc/systemd/system/
+#   cp packaging/.rendered/hubctl-verify.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now hubctl-verify.timer
+
+[Unit]
+Description=hubctl test de restaurabilite des sauvegardes (conteneur ephemere)
+# Miroir du repair : le test manipule docker CLI (conteneur éphémère) —
+# au boot, ne pas démarrer avant que le daemon soit prêt.
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@REAL_USER@
+WorkingDirectory=@PARC_ROOT@
+ExecStart=@PARC_ROOT@/hubctl vault verify
+Environment=PYTHONUNBUFFERED=1
+
+# ── Durcissement (miroir du gabarit repair, validé en exécution réelle) ──
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=@PARC_ROOT@ /home/@REAL_USER@/.config/hubctl
+PrivateTmp=true
+ProtectHome=read-only
+PrivateDevices=true
+ProtectClock=true
+ProtectKernelLogs=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+SystemCallArchitectures=native
+RemoveIPC=true
+ProtectProc=invisible
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

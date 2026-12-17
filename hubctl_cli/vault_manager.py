@@ -306,6 +306,26 @@ def _replay_timeout(sql: bytes) -> int:
     return min(900, max(30, len(sql) // 20_000))
 
 
+def last_verify_summary() -> str:
+    """Ligne `vault status` : dernier test de restaurabilité, lu depuis le
+    marker ``last_verify.json`` (chantier C4). « jamais exécuté » si absent
+    ou illisible — un marker corrompu ne doit jamais faire échouer le
+    statut. Aucune valeur sensible : le marker ne contient que verdict/
+    cause/date (contrat gelé de vault_verify)."""
+    import json
+    from hubctl_cli import vault_verify  # import local : cycle via vault_manager
+    p = vault_verify.marker_path()
+    if not p.exists():
+        return "dernier test restaurabilité : jamais exécuté"
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        verdict = str(data.get("verdict") or "?").upper()
+        date = str(data.get("date") or "?")
+    except (OSError, ValueError):
+        return "dernier test restaurabilité : jamais exécuté"
+    return f"dernier test restaurabilité : {verdict} ({date})"
+
+
 def _restore_db(sql: bytes, *, on_log=None) -> bool:
     """Rejoue le dump SQL dans la base, avec détection d'échec explicite.
 
