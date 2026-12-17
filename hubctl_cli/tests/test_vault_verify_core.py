@@ -1,0 +1,301 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+"""Cœur pur du test de restaurabilité (chantier C4, tâche 1).
+
+Sans docker, sans réseau : plan de vérification (résolution du dernier
+snapshot + garde fraîcheur + pré-checks disque/artefacts), verdict,
+marker JSON (contrat gelé), parse de ``pg_restore --list``.
+"""
+
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+from hubctl_cli import vault_verify
+from hubctl_cli.vault_verify import (
+    EXIT_CODES,
+    TOKEN_MARGIN_S,
+    VERDICTS,
+    build_verify_plan,
+    evaluate_checks,
+    new_report,
+    parse_pg_restore_list,
+    row_counts_check,
+    write_marker,
+)
+
+
+# ── Fixtures ──
+
+@pytest.fixture
+def snaps(tmp_path):
+    d = tmp_path / "snapshots"
+    d.mkdir()
+    return d
+
+
+def _make_snapshot(snaps: Path, name: str = "snapshot_abc-123.tar.zst.enc",
+                   *, age_s: float = 3600, size: int = 4096, now: float | None = None) -> Path:
+    p = snaps / name
+    p.write_bytes(os.urandom(64) * (size // 64))
+    stamp = (now if now is not None else time.time()) - age_s
+    os.utime(p, (stamp, stamp))
+    return p
+
+
+@pytest.fixture
+def vault_ok():
+    """Coffre + clé présents dans le dossier coffre (garde conftest : tmp)."""
+    from hubctl_cli import hub_state
+    vdir = hub_state.vault_dir()
+    vdir.mkdir(parents=True, exist_ok=True)
+    (vdir / "parc.vault.enc").write_bytes(b"HUBCTLV1" + os.urandom(64))
+    (vdir / "parc.vault.key").write_text("passphrase-factice\n")
+    return vdir
+
+
+@pytest.fixture
+def secrets_ok(tmp_path):
+    d = tmp_path / "secrets"
+    d.mkdir()
+    (d / "backup_private_key.pem").write_text("-----BEGIN PRIVATE KEY-----\n")
+    return d
+
+
+def _plan(snaps, secrets, *, free_space=None, now=None, db_snapshot_id=None):
+    return build_verify_plan(
+        snapshots_dir=snaps,
+        secrets_dir=secrets,
+        db_snapshot_id=db_snapshot_id,
+        free_space=free_space,
+        now=now,
+    )
+
+
+# ── Constantes figées (taxonomie C4) ──
+
+def test_taxonomie_verdicts_et_exit_codes_geles():
+    assert VERDICTS == ("pass", "fail", "error", "skipped")
+    assert EXIT_CODES == {"pass": 0, "skipped": 0, "fail": 1, "error": 2}
+
+
+def test_token_margin_s_120():
+    """Garde fraîcheur : marge arbitrée à 120 s (écart explicite au
+    « suivre pra_replicate l.71-82 exactement », cf. plan Global Constraints)."""
+    assert TOKEN_MARGIN_S == 120
+
+
+# ── build_verify_plan : fraîcheur, disque, artefacts ──
+
+def test_snapshot_frais_120s_produit_skipped(snaps, secrets_ok, vault_ok):
+    """Snapshot modifié il y a 30 s (< TOKEN_MARGIN_S) : écriture possiblement
+    en cours → verdict skipped, JAMAIS un fail sur déchiffrement tronqué
+    (review Focus 2)."""
+    now = time.time()
+    _make_snapshot(snaps, age_s=30, now=now)
+    plan = _plan(snaps, secrets_ok, now=now)
+    assert plan["verdict"] == "skipped"
+    assert plan["cause"] == "écriture en cours"
+
+
+def test_disque_insuffisant_produit_error_disk(snaps, secrets_ok, vault_ok):
+    """Libre < 3× taille .enc → error/disk distinct (review Focus 3) —
+    jamais un crash ambigu à 3 h du matin."""
+    now = time.time()
+    snap = _make_snapshot(snaps, age_s=3600, size=10_000_000, now=now)
+    free = 3 * snap.stat().st_size - 1
+    plan = _plan(snaps, secrets_ok, free_space=free, now=now)
+    assert plan["verdict"] == "error"
+    assert plan["cause"] == "disk"
+
+
+def test_verdict_fail_si_cle_coffre_absente(snaps, secrets_ok):
+    """Clé du coffre absente → fail (artefact), exit 1 — le test de
+    restaurabilité échoue quand la chaîne de déchiffrement est cassée."""
+    from hubctl_cli import hub_state
+    now = time.time()
+    _make_snapshot(snaps, age_s=3600, now=now)
+    vdir = hub_state.vault_dir()
+    vdir.mkdir(parents=True, exist_ok=True)
+    (vdir / "parc.vault.enc").write_bytes(b"HUBCTLV1" + os.urandom(64))
+    # parc.vault.key volontairement absente
+    plan = _plan(snaps, secrets_ok, now=now)
+    assert plan["verdict"] == "fail"
+    assert plan["cause"] == "artefact"
+    assert EXIT_CODES[plan["verdict"]] == 1
+
+
+def test_plan_nominal_ne_court_circuite_pas(snaps, secrets_ok, vault_ok):
+    """Snapshot ancien + disque suffisant + clés présentes : aucun verdict
+    court-circuit — la chaîne complète s'exécute."""
+    now = time.time()
+    snap = _make_snapshot(snaps, age_s=3600, now=now)
+    plan = _plan(snaps, secrets_ok, free_space=3 * snap.stat().st_size + 1, now=now)
+    assert plan["verdict"] is None
+    assert plan["cause"] is None
+    assert plan["snapshot"] == snap
+    assert plan["snapshot_id"] == "abc-123"
+    assert plan["fresh"] is False
+    assert all(plan["artefacts"].values())
+
+
+def test_plan_aucun_snapshot_est_un_artefact_fail(snaps, secrets_ok, vault_ok):
+    now = time.time()
+    plan = _plan(snaps, secrets_ok, now=now)
+    assert plan["verdict"] == "fail"
+    assert plan["cause"] == "artefact"
+    assert "snapshot" in plan["missing_artefacts"]
+
+
+def test_resolve_snapshot_db_id_fait_foi_puis_mtime(snaps, secrets_ok, vault_ok):
+    """Règle pra_replicate : l'id ``hub_snapshots`` fait foi (mtime trompeur
+    observé en réel), fallback mtime si la ligne/le fichier manque."""
+    now = time.time()
+    old = _make_snapshot(snaps, "snapshot_old-id.tar.zst.enc", age_s=7200, now=now)
+    new = _make_snapshot(snaps, "snapshot_new-id.tar.zst.enc", age_s=3600, now=now)
+    # id en base → fichier correspondant, PAS le plus récent mtime
+    plan = _plan(snaps, secrets_ok, now=now, db_snapshot_id="old-id")
+    assert plan["snapshot"] == old
+    # id en base mais fichier absent (purge hub) → mtime
+    plan = _plan(snaps, secrets_ok, now=now, db_snapshot_id="ghost-id")
+    assert plan["snapshot"] == new
+    # pas d'id (DB injoignable) → mtime
+    plan = _plan(snaps, secrets_ok, now=now)
+    assert plan["snapshot"] == new
+
+
+# ── evaluate_checks : verdict global ──
+
+def test_evaluate_checks_tout_ok_est_pass():
+    assert evaluate_checks({"restore_full": "ok", "counts": "ok"}) == "pass"
+
+
+def test_evaluate_checks_skipped_ne_degrade_pas():
+    """Checksum indisponible → étape skipped, PAS un échec (spec §8.1)."""
+    checks = {"decrypt": "ok", "checksum_enc": "skipped", "checksum_pgdump": "skipped",
+              "restore_full": "ok", "counts": "ok"}
+    assert evaluate_checks(checks) == "pass"
+
+
+def test_evaluate_checks_fail_artefact():
+    checks = {"decrypt": "ok", "restore_full": "ok", "counts": "fail"}
+    assert evaluate_checks(checks) == "fail"
+
+
+def test_evaluate_checks_error_environnement_passe_devant_fail():
+    """Environnement (error) prioritaire sur l'artefact (fail) — taxonomie
+    distincte : docker injoignable ≠ dump cassé."""
+    assert evaluate_checks({"restore_full": "fail", "docker": "error"}) == "error"
+
+
+def test_row_counts_dvergents_produit_fail():
+    """Counts attendus (dump coffre) ≠ post-replay → check fail → verdict
+    fail (issue Hubctl#1 : un restore partiel ne doit jamais déclarer un
+    succès silencieux)."""
+    assert row_counts_check({"users": 3}, {"users": 3, "applications": 1}) == "ok"
+    assert row_counts_check({"users": 3}, {"users": 2}) == "fail"
+    # table attendue absente du replay = fail
+    assert row_counts_check({"users": 3}, {}) == "fail"
+    checks = {"counts_coffre": row_counts_check({"users": 3}, {"users": 2})}
+    assert evaluate_checks(checks) == "fail"
+
+
+# ── Marker JSON : contrat gelé ──
+
+def test_marker_json_contrat_gele(tmp_path):
+    report = new_report(date="2026-12-17T03:30:00+00:00")
+    report["verdict"] = "pass"
+    report["cause"] = None
+    report["snapshot_id"] = "abc-123"
+    report["steps"]["decrypt"] = {"status": "ok", "duration_s": 1.5}
+    report["steps"]["checksum_enc"] = {"status": "skipped", "duration_s": None}
+    report["db_full"] = {"tables": 12, "users": 3, "applications": 2}
+    report["durations"] = {"total_s": 42.0, "decrypt": 1.5}
+    p = tmp_path / "last_verify.json"
+    write_marker(p, report)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    assert set(data) == {"date", "verdict", "cause", "snapshot_id",
+                         "steps", "db_full", "durations"}
+    assert data["date"] == "2026-12-17T03:30:00+00:00"
+    assert data["verdict"] == "pass"
+    assert data["cause"] is None
+    assert data["snapshot_id"] == "abc-123"
+    assert data["steps"]["decrypt"] == {"status": "ok", "duration_s": 1.5}
+    assert data["db_full"] == {"tables": 12, "users": 3, "applications": 2}
+    assert data["durations"]["total_s"] == 42.0
+    # mapping verdict→exit figé (taxonomie C4 : pass|skipped=0, fail=1, error=2)
+    assert EXIT_CODES["pass"] == 0 and EXIT_CODES["skipped"] == 0
+    assert EXIT_CODES["fail"] == 1 and EXIT_CODES["error"] == 2
+
+
+def test_new_report_squelette_contrat(tmp_path):
+    """new_report() pose exactement les clés du contrat (jamais de clé
+    improvisée par l'orchestration)."""
+    report = new_report()
+    assert set(report) == {"date", "verdict", "cause", "snapshot_id",
+                           "steps", "db_full", "durations"}
+    assert report["verdict"] is None
+    assert report["cause"] is None
+    assert report["snapshot_id"] is None
+    assert report["steps"] == {}
+    assert report["db_full"] == {"tables": None, "users": None, "applications": None}
+
+
+def test_write_marker_ecriture_atomique(tmp_path):
+    """Un crash pendant l'écriture ne corrompt jamais le marker précédent
+    (miroir pra_replicate._write_marker : tmp → os.replace)."""
+    p = tmp_path / "last_verify.json"
+    r1 = new_report(date="d1")
+    r1["verdict"] = "pass"
+    write_marker(p, r1)
+    assert "d1" in p.read_text(encoding="utf-8")
+    # réécriture : pas de .tmp orphelin, contenu remplacé
+    r2 = new_report(date="d2")
+    r2["verdict"] = "fail"
+    write_marker(p, r2)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    assert data["date"] == "d2" and data["verdict"] == "fail"
+    assert not list(tmp_path.glob(".*tmp*"))
+
+
+# ── parse_pg_restore_list ──
+
+_TOC = """\
+;
+; Archive created at 2026-12-17 03:30:00
+;
+5; 1259 16456 TABLE users hubadmin
+10; 1259 16460 TABLE applications hubadmin
+205; 0 16456 TABLE DATA users hubadmin
+210; 0 16460 TABLE DATA applications hubadmin
+4001; 0 0 FK CONSTRAINT fk_app_user hubadmin
+;
+"""
+
+
+def test_parse_pg_restore_list_tables():
+    names = parse_pg_restore_list(_TOC)
+    assert names == ["users", "applications"]
+
+
+def test_parse_pg_restore_list_vide_ou_comments():
+    assert parse_pg_restore_list("") == []
+    assert parse_pg_restore_list(";\n; entete seul\n;\n") == []
+    # contenu non TOC (binaire, autre format) → [] : l'appelant en déduit un fail
+    assert parse_pg_restore_list("\x00\x01garbage") == []
+
+
+def test_parse_pg_restore_list_contient_au_moins_les_tables_coffre():
+    """Le check C4 : le TOC du dump full doit couvrir au moins les tables
+    parsées du dump coffre (référence auto-actualisée, pas de liste en dur)."""
+    vault_tables = ["users", "applications", "service_accounts",
+                    "service_account_app_access", "app_settings",
+                    "user_app_roles", "schema_migrations"]
+    toc_lines = [f"{i}; 1259 16{i} TABLE {t} hubadmin" for i, t in enumerate(vault_tables)]
+    toc_lines += [f"{i}; 0 16{i} TABLE DATA {t} hubadmin" for i, t in enumerate(vault_tables)]
+    parsed = parse_pg_restore_list("\n".join(toc_lines))
+    assert set(vault_tables).issubset(set(parsed))
