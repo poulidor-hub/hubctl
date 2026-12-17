@@ -19,12 +19,18 @@
   Appliqué au login pra-restore ET à `_hub_admin_login` d'actions.py, qui
   inventait `time.time() + 3600` (8 h de confiance sur un token peut-être
   à 15 min).
+- Robustesse du re-login : un login impossible EN COURS de séquence (hub
+  momentanément indisponible pendant un PRA, 401/5xx sur le login, réseau)
+  n'écrase pas le PRA — l'app passe en échec explicite et la séquence
+  reprend dès que le hub re-répond (le login initial reste faillible :
+  l'opérateur est devant l'écran à ce stade).
 - Gabarit `hubctl init` : `ACCESS_TOKEN_EXPIRE_MINUTES=480` → `15` — les
   nouveaux parcs naissent avec le TTL cible du chantier 2.
-- Tests : nouveau `hubctl_cli/tests/test_pra_restore_auth.py` (7 tests :
+- Tests : nouveau `hubctl_cli/tests/test_pra_restore_auth.py` (8 tests :
   poursuite après 401 + re-login, expires_at absent traité comme court,
-  marge 60 s, retry unique puis abandon, chemin nominal sans re-login
-  superflu, contrat 401 → `_TokenExpired`, fallback 0.0) ; 2 tests
+  marge 60 s, re-login impossible sans crash du PRA, retry unique puis
+  abandon, chemin nominal sans re-login superflu, contrat 401 →
+  `_TokenExpired`, fallback 0.0) ; 2 tests
   `test_pra_restore.py` adaptés au nouveau contrat `admin_login ->
   (token, expires)`. TDD rouge (7/7 fail) → vert (67/67) ; suite complète
   du repo en non-régression.

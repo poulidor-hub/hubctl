@@ -113,6 +113,37 @@ def test_marge_60_s_declenche_re_login_avant_appel(monkeypatch):
     assert calls == ["tok-2"]
 
 
+def test_re_login_impossible_ne_tue_pas_la_sequence(monkeypatch):
+    """Hub momentanément indisponible AU re-login (PRA > TTL, hub qui
+    redémarre entre deux apps) : l'app passe en échec, PAS de crash du PRA
+    entier — et la séquence reprend dès que le hub revient."""
+    import urllib.error
+
+    logins = _LoginRecorder([("tok-1", time.time() + 900)])
+    calls: list[str] = []
+
+    def failing_login(base_url, username, password):
+        logins.logins += 1
+        raise urllib.error.URLError("hub momentanément indisponible")
+
+    def fake_restore(base_url, token, slug, backup_id, *, timeout_s=300):
+        calls.append(token)
+        if len(calls) == 1:
+            raise pra_restore._TokenExpired()       # 401 → re-login nécessaire
+        return True
+
+    monkeypatch.setattr(pra_restore, "admin_login", logins)
+    monkeypatch.setattr(pra_restore, "restore_app_data", fake_restore)
+    session = pra_restore._AdminSession("http://localhost:8000", "admin", "pw")
+    session.ensure_fresh()                          # login initial OK
+
+    monkeypatch.setattr(pra_restore, "admin_login", failing_login)   # le hub tombe
+    assert session.restore("app-a", "bk-a") is False    # échec d'app, pas de crash
+
+    monkeypatch.setattr(pra_restore, "admin_login", logins)          # le hub revient
+    assert session.restore("app-b", "bk-b") is True     # la séquence reprend
+
+
 def test_401_persistant_retry_unique_puis_abandon(monkeypatch):
     """401 même après re-login : UN seul retry (pas de boucle infinie),
     l'app est déclarée échouée et la séquence peut continuer."""

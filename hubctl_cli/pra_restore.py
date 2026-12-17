@@ -466,6 +466,9 @@ class _AdminSession:
     - `restore()` : un appel API de la séquence = ensure + retry UNIQUE sur
       401 (un 401 persistant est une vraie erreur d'auth, pas une expiration
       — jamais de boucle ; l'app est déclarée échouée, la séquence continue).
+      Un login impossible en cours de séquence ne tue pas non plus le PRA
+      (hub momentanément indisponible : app en échec, séquence reprend dès
+      que le hub revient).
 
     Le mot de passe ne transite que dans le corps des requêtes de login —
     jamais en ligne de commande, jamais journalisé.
@@ -492,13 +495,17 @@ class _AdminSession:
     def restore(self, slug: str, backup_id: str, *, timeout_s: int = 300) -> bool:
         """Réinjection des données d'une app : ensure avant l'appel, puis
         retry unique sur 401 (re-login). False si échec définitif."""
-        token = self.ensure_fresh()
+        token = self._safe_ensure(slug)
+        if token is None:
+            return False
         try:
             return restore_app_data(self._base_url, token, slug, backup_id,
                                     timeout_s=timeout_s)
         except _TokenExpired:
             self._token, self._expires = None, 0.0    # on ne lui fait plus confiance
-            token = self.ensure_fresh()
+            token = self._safe_ensure(slug)
+            if token is None:
+                return False
             try:
                 return restore_app_data(self._base_url, token, slug, backup_id,
                                         timeout_s=timeout_s)
@@ -508,6 +515,23 @@ class _AdminSession:
                         f"[yellow]⚠ {slug} : token admin refusé (401) même après "
                         "re-login — réinjection abandonnée pour cette app[/yellow]")
                 return False
+
+    def _safe_ensure(self, slug: str) -> str | None:
+        """ensure_fresh, mais un login impossible EN COURS de séquence (hub
+        momentanément indisponible, 401/5xx sur le login, réseau) n'écrase
+        pas le PRA : avertissement + None (l'app passe en échec, la séquence
+        continue). Le login INITIAL de run_pra_restore reste faillible : à
+        ce stade l'opérateur est devant l'écran et une erreur d'auth doit
+        être visible immédiatement."""
+        try:
+            return self.ensure_fresh()
+        except Exception as e:      # URLError/HTTPError/ValueError/OSError…
+            if self._console:
+                self._console.print(
+                    f"[yellow]⚠ {slug} : re-login impossible "
+                    f"({e.__class__.__name__}) — réinjection abandonnée pour "
+                    "cette app, la suite du PRA continue[/yellow]")
+            return None
 
 
 def _resolve_app_dir(slug: str) -> Path | None:
