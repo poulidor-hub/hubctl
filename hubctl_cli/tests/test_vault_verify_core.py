@@ -344,3 +344,102 @@ def test_db_snapshot_checksum_db_ko_ou_ligne_absente(monkeypatch):
     monkeypatch.setattr(vault_verify.subprocess, "run",
                         lambda cmd, **k: _sp.CompletedProcess(cmd, 0, stdout="", stderr=""))
     assert vault_verify._db_snapshot_checksum("uuid") is None
+
+
+# ── Nettoyage du workspace horodaté (fix review round 1) ──
+
+def _fake_docker_env(monkeypatch):
+    """Environnement docker simulé : utilisable, image ok — pour atteindre
+    le corps du run (après création du workspace) sans docker réel."""
+    monkeypatch.setattr(vault_verify, "_docker_usable", lambda: True)
+
+    class _R:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    monkeypatch.setattr(vault_verify, "_docker", lambda *a, **k: _R())
+    monkeypatch.setattr(vault_verify, "_db_snapshot_checksum", lambda sid: None)
+
+
+def test_workspace_supprime_apres_run(tmp_path, monkeypatch, snaps, secrets_ok, vault_ok):
+    """Fix review round 1 (Important) : le répertoire de travail horodaté
+    est créé PENDANT le run et supprimé dans le finally — sinon accumulation
+    de plusieurs Go par run hebdo sous PARC_ROOT (pgdump extrait jamais
+    effacé), disque saturé silencieusement."""
+    import shutil as _shutil
+    now = time.time()
+    _make_snapshot(snaps, age_s=3600, now=now)
+    work = tmp_path / "work"
+    seen = {}
+
+    def fake_crypto(_root):
+        seen["existed_pendant_run"] = work.exists()
+        raise RuntimeError("boom simulé")
+
+    # zstd simulé présent (contrat, pas la dépendance réelle) ; decrypt
+    # simulé en échec : chemin le plus court APRÈS création du workspace.
+    monkeypatch.setattr(vault_verify.shutil, "which",
+                        lambda p: "/usr/bin/zstd" if p == "zstd" else _shutil.which(p))
+    monkeypatch.setattr(vault_verify, "_load_snapshot_crypto", fake_crypto)
+    _fake_docker_env(monkeypatch)
+
+    report = vault_verify.verify_restoration(
+        snapshots_dir=snaps, secrets_dir=secrets_ok,
+        db_snapshot_id=None, workdir=work)
+    assert report["verdict"] == "fail"
+    assert seen["existed_pendant_run"] is True, \
+        "le workspace doit être créé pendant le run (sinon le test ne prouve rien)"
+    assert not work.exists(), "workspace horodaté non supprimé dans le finally"
+
+
+def test_purge_stamps_anciens_bornee(tmp_path, monkeypatch):
+    """Purge au démarrage : les workspaces des runs précédents (> 24 h)
+    sont supprimés ; le stamp courant/récent et les entrées non
+    conventionnelles sont intacts (miroir best-effort _remove_container)."""
+    import datetime as _dt
+    import os as _os
+    base = tmp_path / "verify"
+    base.mkdir()
+    old = base / "20260101-030000"
+    old.mkdir()
+    (old / "postgres").mkdir()
+    (old / "postgres" / "full_dump.pgdump").write_bytes(b"x" * 1024)
+    _os.utime(old, (time.time() - 25 * 3600, time.time() - 25 * 3600))
+    recent = base / _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    recent.mkdir()
+    alien = base / "pas-un-stamp"
+    alien.mkdir()
+
+    from hubctl_cli import hub_state
+    monkeypatch.setattr(hub_state, "_runtime_dir",
+                        lambda name, *a, **k: base if name == "verify" else tmp_path / name)
+    vault_verify._purge_old_workspaces()
+    assert not old.exists(), "stamp > 24 h non purgé"
+    assert recent.exists(), "stamp récent supprimé à tort"
+    assert alien.exists(), "entrée non conventionnelle supprimée à tort"
+    assert base.exists()
+
+
+def test_run_purge_les_stamps_anciens_au_demarrage(tmp_path, monkeypatch, snaps, secrets_ok, vault_ok):
+    """verify_restoration déclenche la purge au début du run (chemin par
+    défaut, workspace non injecté)."""
+    import shutil as _shutil
+    now = time.time()
+    _make_snapshot(snaps, age_s=3600, now=now)
+    calls: list = []
+    monkeypatch.setattr(vault_verify, "_purge_old_workspaces",
+                        lambda *a, **k: calls.append(1))
+
+    def fake_crypto(_root):
+        raise RuntimeError("boom simulé")
+
+    monkeypatch.setattr(vault_verify.shutil, "which",
+                        lambda p: "/usr/bin/zstd" if p == "zstd" else _shutil.which(p))
+    monkeypatch.setattr(vault_verify, "_load_snapshot_crypto", fake_crypto)
+    _fake_docker_env(monkeypatch)
+
+    report = vault_verify.verify_restoration(
+        snapshots_dir=snaps, secrets_dir=secrets_ok, db_snapshot_id=None)
+    assert report["verdict"] == "fail"
+    assert calls, "la purge des anciens stamps n'a pas été déclenchée"

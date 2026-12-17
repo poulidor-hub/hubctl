@@ -394,6 +394,33 @@ def _remove_container() -> None:
         pass
 
 
+_WORKSPACE_STAMP_RE = re.compile(r"\d{8}-\d{6}")
+_PURGE_AGE_S = 24 * 3600  # stamps de plus de 24 h : restes de runs passés
+
+
+def _purge_old_workspaces(max_age_s: int = _PURGE_AGE_S) -> None:
+    """Purge les workspaces horodatés des runs précédents (> 24 h) — chaque
+    run crée un répertoire de plusieurs Go (pgdump extrait ≈ taille du
+    snapshot) : sans purge, accumulation NON BORNÉE sous PARC_ROOT, disque
+    saturé silencieusement et pré-check 3× en error/disk permanent
+    (fix review round 1). Best-effort, miroir ``_remove_container`` :
+    jamais fatal ; les entrées non conventionnelles ne sont pas touchées."""
+    base = hub_state._runtime_dir("verify")
+    try:
+        entries = list(base.iterdir())
+    except OSError:
+        return
+    cutoff = time.time() - max_age_s
+    for entry in entries:
+        try:
+            if not entry.is_dir() or not _WORKSPACE_STAMP_RE.fullmatch(entry.name):
+                continue
+            if entry.stat().st_mtime < cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            continue
+
+
 def _step_timeout(payload_len: int, remaining_s: int) -> int:
     """Timeout d'une étape : proportionnel au volume (pattern
     ``vault_manager._replay_timeout`` : plancher 30 s pour les petits
@@ -487,6 +514,9 @@ def verify_restoration(timeout_s: int = DEFAULT_TIMEOUT_S,
         # systemd rendrait les binds invisibles au dockerd (spec C4).
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         work = hub_state._runtime_dir("verify") / stamp
+        # Restes des runs précédents (> 24 h) partis à la poubelle AVANT
+        # d'en réclamer 3× la taille du .enc au pré-check disque.
+        _purge_old_workspaces()
     try:
         work.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -759,6 +789,13 @@ def verify_restoration(timeout_s: int = DEFAULT_TIMEOUT_S,
                     f"docker rm -f {VERIFY_CONTAINER} (purgé au prochain run)")
         else:
             _remove_container()
+        # ── Workspace horodaté TOUJOURS supprimé (même sur keep-on-failure :
+        # --keep-on-failure ne conserve QUE le conteneur et ses logs, brief
+        # C4) — sinon le pgdump extrait (plusieurs Go sur un snapshot réel)
+        # s'accumule à chaque run hebdo, disque saturé silencieusement.
+        # Le pgdump en clair n'a rien à faire sur le disque plus longtemps
+        # que le run.
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def run_cli(timeout_s: int = DEFAULT_TIMEOUT_S, keep_on_failure: bool = False,
