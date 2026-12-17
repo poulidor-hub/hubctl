@@ -70,9 +70,14 @@ MARKER_FILENAME = "last_verify.json"
 
 # Conteneur éphémère dédié — hub-db n'est JAMAIS ciblé par ce module
 # (seule exception, en lecture SQL seule : le checksum hub_snapshots).
+# Image 17-alpine (fix premier run réel 17/12/2026) : hub-api produit des
+# archives pg_dump en FORMAT 1.16 (client 17, Debian trixie) ; un
+# pg_restore 16 (format ≤ 1.15) ne sait pas les lire (« unsupported
+# version ») — si le client hub-api repasse à 18 un jour, cette constante
+# doit suivre le client qui PRODUIT les dumps.
 VERIFY_CONTAINER = "hub-verify-db"
 VERIFY_NETWORK = "hub-verify-net"
-VERIFY_IMAGE = "postgres:16-alpine"
+VERIFY_IMAGE = "postgres:17-alpine"
 
 #: Seuils durs db_full : tables ≥ 7 (les 7 tables du dump coffre) et
 #: users ≥ 1 (un hub sans user = restore cassé). applications = informationnel.

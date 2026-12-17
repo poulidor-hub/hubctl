@@ -109,7 +109,8 @@ def _wait_pg(container: str, timeout_s: int = 90) -> None:
 
 @pytest.fixture(scope="module")
 def pg_source():
-    """DB jetable dans postgres:16-alpine → mini dumps custom + data-only."""
+    """DB jetable dans postgres:17-alpine (VERIFY_IMAGE — suit le client
+    pg_dump de hub-api, format 1.16) → mini dumps custom + data-only."""
     _dk("rm", "-f", FIXTURE_CONTAINER, check=False)
     try:
         _dk("run", "-d", "--rm", "--name", FIXTURE_CONTAINER,

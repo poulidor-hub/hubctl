@@ -1,3 +1,23 @@
+## [0.35.1] - 17 décembre 2026
+
+### 🔧 Image de vérification postgres:17-alpine (format pgdump 1.16)
+
+- Fix du premier run RÉEL de `hubctl vault verify` : le verify a détecté
+  (correctement, verdict fail) que le dump produit par hub-api est en
+  **format d'archive 1.16** (pg_dump PostgreSQL **17.x**, Debian trixie) —
+  le conteneur de vérification `postgres:16-alpine` (pg_restore ≤ 1.15)
+  refusait de le lire (« unsupported version »).
+- `VERIFY_IMAGE` : `postgres:16-alpine` → **`postgres:17-alpine`** —
+  l'image suit le client pg_dump de hub-api (17.x → format 1.16) ; si le
+  client hub-api repasse à 18 un jour, la constante doit suivre (motif
+  documenté en tête du module).
+- Fixture des tests docker : même constante importée (`VERIFY_IMAGE`),
+  aucune valeur dupliquée. L'image doit être présente sur le parc
+  (`docker pull postgres:17-alpine`) — sans elle, verdict explicite
+  `error/image` (jamais un fail ambigu).
+- Tests : docker 3/3 (chaîne complète sur dump client 17) + suite
+  complète 1956 passed / 7 skipped / 0 failed.
+
 ## [0.35.0] - 17 décembre 2026
 
 ### 🧪 Test automatisé de restaurabilité des sauvegardes (chantier C4)
