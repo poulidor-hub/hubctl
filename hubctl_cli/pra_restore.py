@@ -17,6 +17,9 @@ Restauration scriptable (pipeline, cron, stdin fermé) — exemple complet :
 - `--force` : autorise la restauration sur un parc non vide (re-PRA).
 - `ADMIN_PASSWORD` / `ADMIN_USERNAME` (env, ou `.env` du hub) : credentials
   admin pour la réinjection des données apps (sinon getpass interactif).
+- Token admin court (chantier 2 : 480 → 15 min) : re-login transparent avant
+  chaque réinjection (expiration proche, expires_at absent ou 401) — un PRA
+  plus long que le TTL ne casse plus la réinjection des données.
 """
 from __future__ import annotations
 
@@ -39,6 +42,7 @@ SNAPSHOT_GLOB = "snapshot_*.tar.zst.enc"
 HUB_API_CONTAINER = "hub-api"
 HEALTH_TIMEOUT_S = 900  # gros restore multi-Go : boot + healthcheck > 2-5 min sur petite machine (F10)
 RESTORE_TIMEOUT_S = 600
+TOKEN_MARGIN_S = 60     # re-login en dessous de 60 s de validité restante (chantier 2)
 
 
 def _run(cmd: list[str], *, cwd: Path | None = None, console=None,
@@ -395,8 +399,12 @@ def parse_selection(raw: str | None, slugs: list[str]) -> list[str]:
     return picked
 
 
-def admin_login(base_url: str, username: str, password: str) -> str:
-    """POST /api/token (form password grant) → access_token. urllib stdlib."""
+def admin_login(base_url: str, username: str, password: str) -> tuple[str, float]:
+    """POST /api/auth/token (form password grant) → (access_token, expiration).
+
+    `expires_at` absent ou illisible → expiration 0.0 : le token est traité
+    comme DÉJÀ COURT par `_AdminSession` (re-login au prochain ensure) —
+    jamais de durée inventée (chantier 2, tokens 15 min)."""
     import json as _json
     import urllib.parse
     import urllib.request
@@ -410,7 +418,13 @@ def admin_login(base_url: str, username: str, password: str) -> str:
     token = payload.get("access_token")
     if not token:
         raise ValueError("Réponse login sans access_token")
-    return token
+    expires = 0.0
+    try:
+        expires = datetime.fromisoformat(
+            str(payload.get("expires_at")).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        pass
+    return token, expires
 
 
 def restore_app_data(base_url: str, token: str, slug: str, backup_id: str,
@@ -425,8 +439,75 @@ def restore_app_data(base_url: str, token: str, slug: str, backup_id: str,
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             return 200 <= resp.status < 300
-    except urllib.error.HTTPError:
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            # Token refusé : signalé à _AdminSession (re-login + retry unique),
+            # PAS une échec de restore à enterrer avec les autres HTTPError.
+            raise _TokenExpired() from e
         return False
+
+
+class _TokenExpired(Exception):
+    """HTTP 401 : jeton refusé par le hub (expiré côté serveur, clé JWT
+    renouvelée, décalage d'horloge) — l'appelant peut re-login et réessayer."""
+
+
+class _AdminSession:
+    """Jeton admin pour la séquence de restores du PRA — en mémoire seulement.
+
+    Le hub délivre des tokens courts (chantier 2 : 480 → 15 min) : le login
+    unique d'origine cassait tout PRA dépassant le TTL (300 s de timeout par
+    restore, N apps). Miroir de `_HubAdminSession` (actions.py) — « expiré en
+    cours de commande : on recommence » :
+
+    - `ensure_fresh()` : token absent, expiré ou à moins de TOKEN_MARGIN_S de
+      l'expiration → re-login transparent. `expires_at` absent/illisible
+      (expiration 0.0) → token présumé déjà court : re-login systématique.
+    - `restore()` : un appel API de la séquence = ensure + retry UNIQUE sur
+      401 (un 401 persistant est une vraie erreur d'auth, pas une expiration
+      — jamais de boucle ; l'app est déclarée échouée, la séquence continue).
+
+    Le mot de passe ne transite que dans le corps des requêtes de login —
+    jamais en ligne de commande, jamais journalisé.
+    """
+
+    def __init__(self, base_url: str, username: str, password: str,
+                 console=None):
+        self._base_url = base_url
+        self._username = username
+        self._password = password
+        self._console = console
+        self._token: str | None = None
+        self._expires = 0.0
+
+    def ensure_fresh(self) -> str:
+        """Jeton présumé valable au moins TOKEN_MARGIN_S ; re-login sinon."""
+        if (self._token and self._expires > 0.0
+                and time.time() < self._expires - TOKEN_MARGIN_S):
+            return self._token
+        self._token, self._expires = admin_login(
+            self._base_url, self._username, self._password)
+        return self._token
+
+    def restore(self, slug: str, backup_id: str, *, timeout_s: int = 300) -> bool:
+        """Réinjection des données d'une app : ensure avant l'appel, puis
+        retry unique sur 401 (re-login). False si échec définitif."""
+        token = self.ensure_fresh()
+        try:
+            return restore_app_data(self._base_url, token, slug, backup_id,
+                                    timeout_s=timeout_s)
+        except _TokenExpired:
+            self._token, self._expires = None, 0.0    # on ne lui fait plus confiance
+            token = self.ensure_fresh()
+            try:
+                return restore_app_data(self._base_url, token, slug, backup_id,
+                                        timeout_s=timeout_s)
+            except _TokenExpired:
+                if self._console:
+                    self._console.print(
+                        f"[yellow]⚠ {slug} : token admin refusé (401) même après "
+                        "re-login — réinjection abandonnée pour cette app[/yellow]")
+                return False
 
 
 def _resolve_app_dir(slug: str) -> Path | None:
@@ -563,13 +644,16 @@ def run_pra_restore(kit: str | None = None, *, snapshot: str | None = None,
     selection = _select_apps_interactive(console, all_apps, apps)
 
     todo = [a for a in all_apps if a["slug"] in selection]
-    token: str | None = None
+    session: _AdminSession | None = None
     if todo and not dry_run:
         username = (admin_user or os.environ.get("ADMIN_USERNAME")
                     or _env_lookup("ADMIN_USERNAME") or "admin")
         pw = os.environ.get("ADMIN_PASSWORD") or getpass.getpass(
             f"Mot de passe admin ({username}) : ")
-        token = admin_login(_api_base_url(), username, pw)
+        # Token court (chantier 2) : la session re-login transparentment
+        # (expiration/401) à chaque réinjection — pas de login unique réutilisé.
+        session = _AdminSession(_api_base_url(), username, pw, console=console)
+        session.ensure_fresh()
         console.print("✓ Token admin obtenu")
 
     results: dict[str, str] = {}
@@ -579,8 +663,8 @@ def run_pra_restore(kit: str | None = None, *, snapshot: str | None = None,
             console.print(f"[dim]dry-run : rebuild + restore {slug}[/dim]")
             continue
         ok_build = rebuild_app(slug, console)
-        if a["backup_id"] and token:
-            ok_data = restore_app_data(_api_base_url(), token, slug, a["backup_id"])
+        if a["backup_id"] and session:
+            ok_data = session.restore(slug, a["backup_id"])
             results[slug] = ("✓ restaurée (data réinjectée)" if ok_build and ok_data
                              else "⚠ rebuild ok, réinjection échouée" if ok_build
                              else "✗ rebuild échoué")

@@ -280,8 +280,9 @@ def test_admin_login_posts_form_and_returns_token(monkeypatch):
         return FakeResp()
 
     monkeypatch.setattr(ur, "urlopen", fake_urlopen)
-    token = pra_restore.admin_login("http://localhost:8000", "admin", "pw")
+    token, expires = pra_restore.admin_login("http://localhost:8000", "admin", "pw")
     assert token == "TOK"
+    assert expires == 0.0   # payload sans expires_at → « déjà court » (chantier 2)
     # F7 (PRA VM run 9) : le hub expose /api/auth/token (prefix router auth),
     # pas /api/token → l'ancienne URL rendait le login impossible en PRA.
     assert captured["url"] == "http://localhost:8000/api/auth/token"
@@ -918,7 +919,7 @@ def test_admin_login_poste_sur_api_auth_token():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        token = pra_restore.admin_login(f"http://127.0.0.1:{port}", "admin", "pw")
+        token, _expires = pra_restore.admin_login(f"http://127.0.0.1:{port}", "admin", "pw")
         assert token == "tok"
         assert hits == ["/api/auth/token"]
     finally:
