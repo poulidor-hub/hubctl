@@ -38,6 +38,10 @@ def pytest_configure(config):
         "markers",
         f"{REAL_VAULT_MARKER} : le test éprouve la résolution RÉELLE du chemin "
         "du coffre — la garde « aucun coffre réel » ne s'applique pas à lui.")
+    config.addinivalue_line(
+        "markers",
+        "docker : le test démarre de vrais conteneurs (docker CLI) — sauté "
+        "si docker est absent/injoignable (convention test_compose_socket_proxy).")
 
 
 @pytest.fixture(autouse=True)

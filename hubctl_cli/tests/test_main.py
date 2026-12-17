@@ -1011,3 +1011,33 @@ def test_init_help_itself_explains_resume(capsys):
     out = capsys.readouterr().out
     assert "reprend" in out, "`hubctl init --help` doit dire qu'un .env existant est repris sans --force"
     assert "--force" in out and "régénère" in out, "`--force` doit dire qu'il régénère le .env"
+
+
+# ── `vault verify` : dispatch direct, jamais de déverrouillage interactif
+#    (chantier C4 — un timer hebdo à 03:30 ne doit pas attendre une saisie :
+#    clé du coffre absente = verdict fail/artefact, exit 1) ──
+
+def test_vault_verify_dispatch_defauts(monkeypatch):
+    args = build_parser().parse_args(["vault", "verify"])
+    with mock.patch("hubctl_cli.vault_verify.run_cli", return_value=0) as spy:
+        assert m._run(args) == 0
+    spy.assert_called_once_with(timeout_s=1800, keep_on_failure=False, as_json=False)
+
+
+def test_vault_verify_dispatch_flags_et_rc(monkeypatch):
+    args = build_parser().parse_args(
+        ["vault", "verify", "--timeout", "42", "--keep-on-failure", "--json"])
+    with mock.patch("hubctl_cli.vault_verify.run_cli", return_value=2) as spy:
+        assert m._run(args) == 2
+    spy.assert_called_once_with(timeout_s=42, keep_on_failure=True, as_json=True)
+
+
+def test_vault_verify_ne_deverrouille_pas_le_coffre(monkeypatch):
+    """verify ne passe PAS par _unlock_vault_cli (prompt getpass) — dispatch
+    avant tout déverrouillage."""
+    args = build_parser().parse_args(["vault", "verify"])
+    unlock = mock.Mock(side_effect=AssertionError("verify ne doit pas déverrouiller"))
+    monkeypatch.setattr(m, "_unlock_vault_cli", unlock)
+    with mock.patch("hubctl_cli.vault_verify.run_cli", return_value=0):
+        assert m._run(args) == 0
+    unlock.assert_not_called()

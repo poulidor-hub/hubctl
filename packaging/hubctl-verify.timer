@@ -1,0 +1,20 @@
+# hubctl-verify.timer — planification du test de restaurabilité
+# (hebdomadaire, dimanche 03:30 — avant le repair quotidien de 04:30).
+#
+# Déclenche hubctl-verify.service (one-shot). Persistent=true : le cycle
+# rattrapé au boot si la machine était éteinte à l'heure prévue.
+#
+# Installation :
+#   cp packaging/.rendered/hubctl-verify.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now hubctl-verify.timer
+
+[Unit]
+Description=hubctl planification du test de restaurabilite (dimanche 03:30)
+
+[Timer]
+OnCalendar=@VERIFY_ONCALENDAR@
+Persistent=true
+Unit=hubctl-verify.service
+
+[Install]
+WantedBy=timers.target

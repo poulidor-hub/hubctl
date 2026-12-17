@@ -306,6 +306,15 @@ def build_parser() -> argparse.ArgumentParser:
     vault_sub.add_parser("backup", help="Synchroniser et sauvegarder le coffre")
     vault_sub.add_parser("restore", help="Restaurer les .env depuis le coffre")
     vault_sub.add_parser("status", help="Verifier les divergences")
+    vault_verify_parser = vault_sub.add_parser(
+        "verify", help="Tester la restaurabilite (snapshot + coffre) dans un "
+                       "conteneur postgres ephemere")
+    vault_verify_parser.add_argument("--timeout", type=int, default=1800,
+                                     help="Budget global en secondes (defaut 1800)")
+    vault_verify_parser.add_argument("--keep-on-failure", action="store_true",
+                                     help="Conserver le conteneur en cas d'echec (debug)")
+    vault_verify_parser.add_argument("--json", action="store_true",
+                                     help="Afficher le rapport marker en JSON")
     vault_export_parser = vault_sub.add_parser("export", help="Exporter le coffre")
     vault_export_parser.add_argument("dest", help="Chemin de destination")
     vault_import_parser = vault_sub.add_parser("import", help="Importer un coffre")
@@ -813,6 +822,14 @@ def _run(args) -> int:
             vault_mgr = VaultManager(vault)
 
             # Déverrouiller le coffre si nécessaire (clé locale d'abord)
+            # — SAUF verify : jamais de prompt (timer 03:30), verdict
+            # fail/artefact si la clé locale est absente.
+            if args.vault_action == "verify":
+                from hubctl_cli import vault_verify
+                return vault_verify.run_cli(
+                    timeout_s=args.timeout,
+                    keep_on_failure=getattr(args, "keep_on_failure", False),
+                    as_json=getattr(args, "json", False))
             if not _unlock_vault_cli(vault, console):
                 return 1
 
@@ -841,6 +858,9 @@ def _run(args) -> int:
                         console.print(f"  • {target}")
                 else:
                     console.print("[green]Aucune divergence.[/green]")
+                # Chantier C4 : dernier test de restaurabilité (marker verify)
+                from hubctl_cli.vault_manager import last_verify_summary
+                console.print(f"[dim]{last_verify_summary()}[/dim]")
                 return 0
 
             elif args.vault_action == "export":
