@@ -807,8 +807,13 @@ def verify_restoration(timeout_s: int = DEFAULT_TIMEOUT_S,
         # C4) — sinon le pgdump extrait (plusieurs Go sur un snapshot réel)
         # s'accumule à chaque run hebdo, disque saturé silencieusement.
         # Le pgdump en clair n'a rien à faire sur le disque plus longtemps
-        # que le run.
-        shutil.rmtree(work, ignore_errors=True)
+        # que le run. Garde (C4-bis) : on ne nettoie que ce qui vit sous le
+        # runtime dir — un workdir INJECTÉ hors de ce périmètre (aucun
+        # caller en prod) n'est jamais supprimé.
+        if work.is_relative_to(hub_state._runtime_dir("verify")):
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            log(f"[verify] ⚠ workspace hors runtime dir conservé : {work}")
 
 
 def run_cli(timeout_s: int = DEFAULT_TIMEOUT_S, keep_on_failure: bool = False,
