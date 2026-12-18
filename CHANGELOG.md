@@ -1,3 +1,19 @@
+## [0.35.2] - 18 décembre 2026
+
+### 🔑 Fix PRA — credentials admin lus dans le `.env` restauré, plus de prompt
+
+- `pra-restore` : le mot de passe admin pour la réinjection des données
+  apps est résolu en 3 niveaux — `ADMIN_PASSWORD` env (override scriptable,
+  secret non affiché) → **`.env` du hub restauré** (le kit PRA contient le
+  coffre, le restore des fichiers a déjà réécrit `HUB_DIR/.env`) → getpass
+  interactif en dernier recours.
+- L'opérateur n'a plus à connaître/taper un mot de passe qu'il vient
+  juste de restaurer : les credentials du `.env` sont **affichés**
+  (`login / mot de passe`) — demande explicite PRA.
+- PRA-README.txt des kits : ligne documentant ce comportement.
+- Tests : 3 nouveaux (lecture `.env` + affichage, priorité env sans
+  fuite du secret, fallback getpass) — 1959 passed / 7 skipped / 0 failed.
+
 ## [0.35.1] - 17 décembre 2026
 
 ### 🔧 Image de vérification postgres:17-alpine (format pgdump 1.16)

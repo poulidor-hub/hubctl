@@ -26,6 +26,7 @@ import time
 import pytest
 
 from hubctl_cli import pra_restore
+from hubctl_cli import hub_state
 
 
 class _LoginRecorder:
@@ -217,3 +218,81 @@ def test_admin_login_sans_expires_at_renvoie_expiration_nulle(monkeypatch):
     token, expires = pra_restore.admin_login("http://localhost:8000", "admin", "pw")
     assert token == "TOK"
     assert expires == 0.0
+
+
+# ── Résolution du mot de passe admin — .env restauré (0.35.2) ──
+# Le kit PRA contient le coffre : le restore des fichiers a DÉJÀ réécrit
+# HUB_DIR/.env (ADMIN_PASSWORD/ADMIN_USERNAME). L'opérateur d'un PRA ne
+# connaît pas ce mot de passe — inutile de lui faire en taper un : lecture
+# du .env + affichage des credentials. Ordre : env (override scriptable,
+# secret non affiché — le scripteur le connaît) → .env restauré (affiché)
+# → getpass interactif en dernier recours. Mots de passe de test factices.
+
+def _setup_auth(monkeypatch, tmp_path, *, env_pw=None, dotenv_pw=None):
+    """Env ADMIN_PASSWORD (ou absente) + HUB_DIR/.env factice + getpass
+    instrumenté (retour factice, compteur d'appels — jamais de prompt réel)."""
+    from rich.console import Console  # noqa: F401 (parité avec les usages)
+
+    monkeypatch.setattr(hub_state, "HUB_DIR", tmp_path / "HUB_base")
+    if dotenv_pw is None:
+        (hub_state.HUB_DIR / ".env").unlink(missing_ok=True)
+    else:
+        hub_state.HUB_DIR.mkdir(parents=True)
+        (hub_state.HUB_DIR / ".env").write_text(
+            f"HUB_API_PORT=8010\nADMIN_PASSWORD={dotenv_pw}\n")
+    if env_pw is None:
+        monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    else:
+        monkeypatch.setenv("ADMIN_PASSWORD", env_pw)
+
+    calls = []
+
+    def fake_getpass(prompt=""):
+        calls.append(prompt)
+        return "saisi-au-clavier"
+
+    monkeypatch.setattr("getpass.getpass", fake_getpass)
+    return calls
+
+
+def test_password_lu_dans_le_env_restauré(monkeypatch, tmp_path):
+    """.env restauré contenant ADMIN_PASSWORD : mot de passe résolu depuis
+    le .env (via _env_lookup), AUCUN getpass, credentials affichés à
+    l'opérateur (login + mot de passe — c'est la demande explicite)."""
+    from rich.console import Console
+
+    calls = _setup_auth(monkeypatch, tmp_path, dotenv_pw="pw-du-env-factice")
+    console = Console(record=True)
+    pw = pra_restore._resolve_admin_password("admin", console=console)
+    assert pw == "pw-du-env-factice"
+    assert calls == []                       # aucun prompt interactif
+    out = console.export_text()
+    assert "pw-du-env-factice" in out        # affiché : l'opérateur le lit
+    assert "admin" in out                    # login affiché aussi
+
+
+def test_env_var_override_prioritaire(monkeypatch, tmp_path):
+    """ADMIN_PASSWORD en env + .env présent : la variable d'env gagne
+    (contrat scriptable inchangé) et son secret n'est JAMAIS affiché ;
+    le .env n'est pas lu ni affiché."""
+    from rich.console import Console
+
+    calls = _setup_auth(monkeypatch, tmp_path, env_pw="pw-de-env-var",
+                        dotenv_pw="pw-du-env-factice")
+    console = Console(record=True)
+    pw = pra_restore._resolve_admin_password("admin", console=console)
+    assert pw == "pw-de-env-var"
+    assert calls == []
+    out = console.export_text()
+    assert "pw-de-env-var" not in out        # secret env non affiché
+    assert "pw-du-env-factice" not in out    # .env ni lu ni affiché
+
+
+def test_getpass_fallback_si_absent_partout(monkeypatch, tmp_path):
+    """Ni env ni .env : dernier recours getpass interactif, une seule
+    fois, avec le login rappelé dans le prompt."""
+    calls = _setup_auth(monkeypatch, tmp_path)   # ni env ni .env
+    pw = pra_restore._resolve_admin_password("op", console=None)
+    assert pw == "saisi-au-clavier"
+    assert len(calls) == 1
+    assert "op" in calls[0]                  # prompt « Mot de passe admin (op) »

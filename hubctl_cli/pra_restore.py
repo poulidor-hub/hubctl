@@ -15,8 +15,11 @@ Restauration scriptable (pipeline, cron, stdin fermé) — exemple complet :
   restore (défaut : prompt interactif — en pipeline, stdin fermé = aucune
   app sélectionnée, avec avertissement explicite).
 - `--force` : autorise la restauration sur un parc non vide (re-PRA).
-- `ADMIN_PASSWORD` / `ADMIN_USERNAME` (env, ou `.env` du hub) : credentials
-  admin pour la réinjection des données apps (sinon getpass interactif).
+- `ADMIN_PASSWORD` / `ADMIN_USERNAME` : credentials admin pour la
+  réinjection des données apps — variable d'env (override scriptable,
+  secret non affiché) → `.env` du hub restauré (le kit contient le coffre :
+  credentials lus et affichés à l'opérateur — aucun prompt) → getpass
+  interactif en dernier recours.
 - Token admin court (chantier 2 : 480 → 15 min) : re-login transparent avant
   chaque réinjection (expiration proche, expires_at absent ou 401) — un PRA
   plus long que le TTL ne casse plus la réinjection des données.
@@ -195,6 +198,35 @@ def _env_lookup(key: str) -> str | None:
 
 def _api_base_url() -> str:
     return f"http://localhost:{_env_lookup('HUB_API_PORT') or '8000'}"
+
+
+def _resolve_admin_password(username: str, *, console=None) -> str:
+    """Mot de passe admin pour la réinjection, par priorité :
+
+    1. `ADMIN_PASSWORD` (variable d'environnement) — override scriptable,
+       secret NON affiché (celui qui scripte le connaît déjà) ;
+    2. `.env` du hub restauré — le kit PRA contient le coffre, le restore
+       des fichiers a déjà réécrit HUB_DIR/.env : on y lit le mot de passe
+       et on l'AFFICHE à l'opérateur (il n'a pas à le connaître ni à le
+       taper) ;
+    3. getpass interactif (dernier recours : .env incomplet).
+    """
+    import getpass
+    import os
+
+    pw = os.environ.get("ADMIN_PASSWORD")
+    if pw:
+        if console:
+            console.print("[dim]✓ ADMIN_PASSWORD : override environnement "
+                          "(secret non affiché)[/dim]")
+        return pw
+    pw = _env_lookup("ADMIN_PASSWORD")
+    if pw:
+        if console:
+            console.print(f"✓ Credentials admin lus dans le .env restauré — "
+                          f"login : {username} / mot de passe : {pw}")
+        return pw
+    return getpass.getpass(f"Mot de passe admin ({username}) : ")
 
 
 # ── Étape 4 : injection du snapshot ──
@@ -672,8 +704,7 @@ def run_pra_restore(kit: str | None = None, *, snapshot: str | None = None,
     if todo and not dry_run:
         username = (admin_user or os.environ.get("ADMIN_USERNAME")
                     or _env_lookup("ADMIN_USERNAME") or "admin")
-        pw = os.environ.get("ADMIN_PASSWORD") or getpass.getpass(
-            f"Mot de passe admin ({username}) : ")
+        pw = _resolve_admin_password(username, console=console)
         # Token court (chantier 2) : la session re-login transparentment
         # (expiration/401) à chaque réinjection — pas de login unique réutilisé.
         session = _AdminSession(_api_base_url(), username, pw, console=console)

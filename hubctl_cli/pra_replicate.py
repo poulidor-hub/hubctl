@@ -36,6 +36,9 @@ Restauration sur un serveur neuf :
 
 L'assistant détecte ce kit automatiquement (garder HUB-PRA-KIT.json à côté
 du coffre).
+
+`pra-restore` lit le mot de passe admin dans le `.env` restauré (aucun
+prompt ; override `ADMIN_PASSWORD` possible).
 """
 
 
