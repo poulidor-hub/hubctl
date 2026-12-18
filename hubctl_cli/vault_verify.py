@@ -484,6 +484,15 @@ def verify_restoration(timeout_s: int = DEFAULT_TIMEOUT_S,
             + (f" — {cause}" if cause else ""))
         return report
 
+    # ── Purge des restes de runs précédents AVANT le plan (C4-bis) : si le
+    # disque est saturé par ces restes, le pré-check 3× de build_verify_plan
+    # retournerait error/disk AVANT la purge — chemin de récupération fermé
+    # (chaque run suivant hériterait du même disque saturé). Best-effort,
+    # uniquement sur le chemin par défaut : un workdir injecté (tests /
+    # usage avancé) ne déclenche pas de nettoyage du runtime dir.
+    if workdir is None:
+        _purge_old_workspaces()
+
     # ── (a) Résolution du dernier snapshot + pré-checks (cœur pur) ──
     if db_snapshot_id is _AUTO:
         try:
@@ -516,12 +525,11 @@ def verify_restoration(timeout_s: int = DEFAULT_TIMEOUT_S,
         work = Path(workdir)
     else:
         # Workspace sous PARC_ROOT, JAMAIS /tmp : PrivateTmp du gabarit
-        # systemd rendrait les binds invisibles au dockerd (spec C4).
+        # systemd rendrait les binds invisibles au dockerd (spec C4). Les
+        # restes de runs précédents (> 24 h) sont déjà partis à la poubelle
+        # plus haut, AVANT le pré-check disque (3× la taille du .enc).
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         work = hub_state._runtime_dir("verify") / stamp
-        # Restes des runs précédents (> 24 h) partis à la poubelle AVANT
-        # d'en réclamer 3× la taille du .enc au pré-check disque.
-        _purge_old_workspaces()
     try:
         work.mkdir(parents=True, exist_ok=True)
     except OSError:

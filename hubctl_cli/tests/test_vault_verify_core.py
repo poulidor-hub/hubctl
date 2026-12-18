@@ -443,3 +443,39 @@ def test_run_purge_les_stamps_anciens_au_demarrage(tmp_path, monkeypatch, snaps,
         snapshots_dir=snaps, secrets_dir=secrets_ok, db_snapshot_id=None)
     assert report["verdict"] == "fail"
     assert calls, "la purge des anciens stamps n'a pas été déclenchée"
+
+
+def test_purge_avant_le_precheck_disque(tmp_path, monkeypatch, snaps, secrets_ok, vault_ok):
+    """C4-bis #1 : un disque saturé PAR les restes de runs précédents ne
+    ferme pas le chemin de récupération — la purge passe AVANT le
+    pré-check disque de build_verify_plan (3× la taille du .enc) ; sinon
+    error/disk retourne avant d'avoir purgé et chaque run suivant hérite
+    du même disque saturé, à jamais."""
+    import shutil as _shutil
+    import types as _types
+
+    base = tmp_path / "verify"
+    base.mkdir()
+    leftover = base / "20260101-030000"
+    leftover.mkdir()
+    (leftover / "postgres").mkdir()
+    (leftover / "postgres" / "full_dump.pgdump").write_bytes(b"x" * 1024)
+    old = time.time() - 25 * 3600
+    os.utime(leftover, (old, old))
+
+    from hubctl_cli import hub_state
+    monkeypatch.setattr(hub_state, "_runtime_dir",
+                        lambda name, *a, **k: base if name == "verify" else tmp_path / name)
+    # Disque saturé (libre = 0, quel que soit le vrai disque) : le pré-check
+    # 3× court-circuite en error/disk — APRÈS être passé par la purge.
+    usage = _types.SimpleNamespace(total=1, used=1, free=0)
+    monkeypatch.setattr(vault_verify.shutil, "disk_usage", lambda _p: usage)
+
+    _make_snapshot(snaps, age_s=3600)
+    report = vault_verify.verify_restoration(
+        snapshots_dir=snaps, secrets_dir=secrets_ok, db_snapshot_id=None)
+    assert report["verdict"] == "error"
+    assert report["cause"] == "disk"
+    assert not leftover.exists(), \
+        "restes > 24 h non purgés : error/disk retourne AVANT la purge " \
+        "(chemin de récupération fermé)"
