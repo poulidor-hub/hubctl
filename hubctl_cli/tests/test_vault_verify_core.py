@@ -370,7 +370,12 @@ def test_workspace_supprime_apres_run(tmp_path, monkeypatch, snaps, secrets_ok, 
     import shutil as _shutil
     now = time.time()
     _make_snapshot(snaps, age_s=3600, now=now)
+    # Workspace SOUS le runtime dir (contrat du finally : il ne nettoie que
+    # ce qui vit sous _runtime_dir("verify") — cf. garde C4-bis #3).
     work = tmp_path / "work"
+    from hubctl_cli import hub_state
+    monkeypatch.setattr(hub_state, "_runtime_dir",
+                        lambda name, *a, **k: tmp_path if name == "verify" else tmp_path / name)
     seen = {}
 
     def fake_crypto(_root):
@@ -391,6 +396,38 @@ def test_workspace_supprime_apres_run(tmp_path, monkeypatch, snaps, secrets_ok, 
     assert seen["existed_pendant_run"] is True, \
         "le workspace doit être créé pendant le run (sinon le test ne prouve rien)"
     assert not work.exists(), "workspace horodaté non supprimé dans le finally"
+
+
+def test_workspace_injecte_hors_runtime_dir_conserve(tmp_path, monkeypatch, snaps, secrets_ok, vault_ok):
+    """C4-bis #3 : garde du finally — un workdir INJECTÉ hors du runtime
+    dir n'est JAMAIS supprimé (au cas où un futur caller injecte un
+    workdir ; la prod n'en injecte pas). Le nettoyage ne vise que ce qui
+    vit sous ``_runtime_dir("verify")``."""
+    import shutil as _shutil
+    _make_snapshot(snaps, age_s=3600)
+    base = tmp_path / "verify"          # runtime dir simulé : PAS le parent de work
+    work = tmp_path / "injection-hors-runtime"
+    work.mkdir()
+    (work / "precieux.txt").write_text("à ne pas perdre")
+
+    from hubctl_cli import hub_state
+    monkeypatch.setattr(hub_state, "_runtime_dir",
+                        lambda name, *a, **k: base if name == "verify" else tmp_path / name)
+
+    def fake_crypto(_root):
+        raise RuntimeError("boom simulé")
+
+    monkeypatch.setattr(vault_verify.shutil, "which",
+                        lambda p: "/usr/bin/zstd" if p == "zstd" else _shutil.which(p))
+    monkeypatch.setattr(vault_verify, "_load_snapshot_crypto", fake_crypto)
+    _fake_docker_env(monkeypatch)
+
+    report = vault_verify.verify_restoration(
+        snapshots_dir=snaps, secrets_dir=secrets_ok,
+        db_snapshot_id=None, workdir=work)
+    assert report["verdict"] == "fail"
+    assert (work / "precieux.txt").read_text() == "à ne pas perdre", \
+        "workdir injecté hors runtime dir supprimé par le finally"
 
 
 def test_purge_stamps_anciens_bornee(tmp_path, monkeypatch):
@@ -443,3 +480,39 @@ def test_run_purge_les_stamps_anciens_au_demarrage(tmp_path, monkeypatch, snaps,
         snapshots_dir=snaps, secrets_dir=secrets_ok, db_snapshot_id=None)
     assert report["verdict"] == "fail"
     assert calls, "la purge des anciens stamps n'a pas été déclenchée"
+
+
+def test_purge_avant_le_precheck_disque(tmp_path, monkeypatch, snaps, secrets_ok, vault_ok):
+    """C4-bis #1 : un disque saturé PAR les restes de runs précédents ne
+    ferme pas le chemin de récupération — la purge passe AVANT le
+    pré-check disque de build_verify_plan (3× la taille du .enc) ; sinon
+    error/disk retourne avant d'avoir purgé et chaque run suivant hérite
+    du même disque saturé, à jamais."""
+    import shutil as _shutil
+    import types as _types
+
+    base = tmp_path / "verify"
+    base.mkdir()
+    leftover = base / "20260101-030000"
+    leftover.mkdir()
+    (leftover / "postgres").mkdir()
+    (leftover / "postgres" / "full_dump.pgdump").write_bytes(b"x" * 1024)
+    old = time.time() - 25 * 3600
+    os.utime(leftover, (old, old))
+
+    from hubctl_cli import hub_state
+    monkeypatch.setattr(hub_state, "_runtime_dir",
+                        lambda name, *a, **k: base if name == "verify" else tmp_path / name)
+    # Disque saturé (libre = 0, quel que soit le vrai disque) : le pré-check
+    # 3× court-circuite en error/disk — APRÈS être passé par la purge.
+    usage = _types.SimpleNamespace(total=1, used=1, free=0)
+    monkeypatch.setattr(vault_verify.shutil, "disk_usage", lambda _p: usage)
+
+    _make_snapshot(snaps, age_s=3600)
+    report = vault_verify.verify_restoration(
+        snapshots_dir=snaps, secrets_dir=secrets_ok, db_snapshot_id=None)
+    assert report["verdict"] == "error"
+    assert report["cause"] == "disk"
+    assert not leftover.exists(), \
+        "restes > 24 h non purgés : error/disk retourne AVANT la purge " \
+        "(chemin de récupération fermé)"

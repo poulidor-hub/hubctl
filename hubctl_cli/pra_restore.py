@@ -526,27 +526,49 @@ class _AdminSession:
 
     def restore(self, slug: str, backup_id: str, *, timeout_s: int = 300) -> bool:
         """Réinjection des données d'une app : ensure avant l'appel, puis
-        retry unique sur 401 (re-login). False si échec définitif."""
+        retry unique sur 401 (re-login). Un hub injoignable PENDANT l'appel
+        (URLError) n'écrase pas le PRA : avertissement + False — False si
+        échec définitif."""
         token = self._safe_ensure(slug)
         if token is None:
             return False
         try:
-            return restore_app_data(self._base_url, token, slug, backup_id,
-                                    timeout_s=timeout_s)
+            return self._restore_call(token, slug, backup_id, timeout_s=timeout_s)
         except _TokenExpired:
             self._token, self._expires = None, 0.0    # on ne lui fait plus confiance
             token = self._safe_ensure(slug)
             if token is None:
                 return False
             try:
-                return restore_app_data(self._base_url, token, slug, backup_id,
-                                        timeout_s=timeout_s)
+                return self._restore_call(token, slug, backup_id, timeout_s=timeout_s)
             except _TokenExpired:
                 if self._console:
                     self._console.print(
                         f"[yellow]⚠ {slug} : token admin refusé (401) même après "
                         "re-login — réinjection abandonnée pour cette app[/yellow]")
                 return False
+
+    def _restore_call(self, token: str, slug: str, backup_id: str,
+                      *, timeout_s: int) -> bool:
+        """Un appel API de restore, URLError comprise : le hub qui tombe
+        ENTRE DEUX APPS (réseau, hub qui redémarre) ne doit pas tuer la
+        séquence — miroir `_safe_ensure` : avertissement « hub injoignable »,
+        l'app passe en échec explicite et la séquence continue avec les apps
+        suivantes (la docstring `_AdminSession` reste exacte)."""
+        import urllib.error
+        try:
+            return restore_app_data(self._base_url, token, slug, backup_id,
+                                    timeout_s=timeout_s)
+        except urllib.error.URLError as e:
+            # HTTPError (401 → _TokenExpired, autres codes → False) est déjà
+            # entièrement traité par restore_app_data : un URLError qui
+            # sorte est un vrai « hub injoignable » (pas de réponse HTTP).
+            if self._console:
+                self._console.print(
+                    f"[yellow]⚠ {slug} : hub injoignable "
+                    f"({e.__class__.__name__}) — app en échec, la séquence "
+                    "continue[/yellow]")
+            return False
 
     def _safe_ensure(self, slug: str) -> str | None:
         """ensure_fresh, mais un login impossible EN COURS de séquence (hub

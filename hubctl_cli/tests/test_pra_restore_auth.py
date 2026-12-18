@@ -145,6 +145,46 @@ def test_re_login_impossible_ne_tue_pas_la_sequence(monkeypatch):
     assert session.restore("app-b", "bk-b") is True     # la séquence reprend
 
 
+def test_url_error_mid_restore_ne_tue_pas_la_sequence(monkeypatch):
+    """C2-bis #2 : le hub tombe ENTRE DEUX APPS — URLError au POST de
+    restore lui-même (pas au login). Miroir de la résilience login
+    (`_safe_ensure`) : l'app passe en échec explicite (avertissement « hub
+    injoignable »), PAS de crash du PRA entier, la séquence continue avec
+    les apps suivantes — la docstring `_AdminSession` (« un hub
+    momentanément indisponible : app en échec, séquence reprend ») devient
+    exacte pour l'appel API aussi."""
+    import urllib.error
+
+    from rich.console import Console
+
+    logins = _LoginRecorder([("tok-1", time.time() + 900)])
+    calls: list[str] = []
+
+    def fake_restore(base_url, token, slug, backup_id, *, timeout_s=300):
+        calls.append(slug)
+        if slug == "app-b":
+            raise urllib.error.URLError("hub tombé entre deux apps")
+        return True
+
+    monkeypatch.setattr(pra_restore, "admin_login", logins)
+    monkeypatch.setattr(pra_restore, "restore_app_data", fake_restore)
+    console = Console(record=True)
+    session = pra_restore._AdminSession("http://localhost:8000", "admin", "pw",
+                                        console=console)
+    session.ensure_fresh()                              # login initial OK
+
+    assert session.restore("app-a", "bk-a") is True     # app 1 OK
+    # Hub tombé : app 2 en échec EXPLICITE, pas de crash de la séquence
+    assert session.restore("app-b", "bk-b") is False
+    out = console.export_text()
+    assert "app-b" in out
+    assert "injoignable" in out and "continue" in out
+    # Hub revenu : app 3 tentée — séquence complète, aucun re-login parasite
+    assert session.restore("app-c", "bk-c") is True
+    assert calls == ["app-a", "app-b", "app-c"]
+    assert logins.logins == 1
+
+
 def test_401_persistant_retry_unique_puis_abandon(monkeypatch):
     """401 même après re-login : UN seul retry (pas de boucle infinie),
     l'app est déclarée échouée et la séquence peut continuer."""
