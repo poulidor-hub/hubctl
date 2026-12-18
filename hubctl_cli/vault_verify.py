@@ -243,6 +243,25 @@ def row_counts_check(expected: dict[str, int], actual: dict[str, int]) -> str:
     return "ok"
 
 
+def pgdump_checksum_check(manifest: dict | None, digest: str | None) -> str:
+    """Checksum du pgdump via le manifest du snapshot (producteur HUB_base
+    ≥ 3.137.2 : ``checksums.pg_dump`` = sha256 du ``postgres/full_dump.pgdump``,
+    persisté dans le ``manifest.json`` à la racine du tar).
+
+    - match → ``ok`` ; mismatch → ``fail`` (artefact corrompu) ;
+    - manifest absent / clé absente (snapshots anciens, pré-3.137.2) /
+      digest indisponible → ``skipped`` (checksum indisponible ≠ dump
+      cassé, cf. taxonomie)."""
+    expected = None
+    if isinstance(manifest, dict):
+        checksums = manifest.get("checksums")
+        if isinstance(checksums, dict):
+            expected = checksums.get("pg_dump")
+    if not expected or digest is None:
+        return "skipped"
+    return "ok" if digest == expected else "fail"
+
+
 def new_report(*, date: str | None = None) -> dict:
     """Squelette du rapport marker — contrat JSON gelé (plan C4) :
     ``{date, verdict, cause, snapshot_id, steps, db_full, durations}``."""
@@ -549,10 +568,8 @@ def verify_restoration(timeout_s: int = DEFAULT_TIMEOUT_S,
             log("[verify] checksum .enc ≠ hub_snapshots.checksum_sha256")
         else:
             record("checksum_enc", "ok", time.monotonic() - t)
-        # Checksum du pgdump en clair : jamais persisté à la création
-        # (manifest {} dans snapshot_engine) → skipped documenté + ticket
-        # HUB_base « persistez le checksum du dump à la création ».
-        record("checksum_pgdump", "skipped")
+        # Checksum du pgdump : vérifié APRÈS extraction (étape e-bis) —
+        # le checksum vit dans le manifest.json du tar (HUB_base ≥ 3.137.2).
 
         # ── (d) Déchiffrement du snapshot (module réel HUB_base) ──
         t = time.monotonic()
@@ -604,6 +621,27 @@ def verify_restoration(timeout_s: int = DEFAULT_TIMEOUT_S,
             log("[verify] tar sans postgres/full_dump.pgdump")
             return finalize("fail", "artefact")
         record("extract", "ok", time.monotonic() - t)
+
+        # ── (e-bis) Checksum du pgdump via le manifest du tar (producteur
+        # HUB_base ≥ 3.137.2 : ``checksums.pg_dump`` persisté à la création ;
+        # snapshots anciens → manifest sans la clé → skipped). Mismatch →
+        # fail (artefact corrompu, verdict dégradé). JAMAIS bloquant :
+        # toute erreur de lecture (manifest illisible, dump absent) →
+        # skipped + warning, jamais de crash du run.
+        t = time.monotonic()
+        try:
+            manifest_path = work / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8")) \
+                if manifest_path.exists() else None
+            status = pgdump_checksum_check(manifest, _sha256_file(pgdump))
+        except (OSError, ValueError):
+            status = "skipped"
+            log("[verify] ⚠ manifest/checksum illisible — "
+                "checksum pgdump non vérifié (étape skipped)")
+        record("checksum_pgdump", status, time.monotonic() - t)
+        if status == "fail":
+            log("[verify] checksum pgdump ≠ manifest.checksums.pg_dump")
+            return finalize("fail", "artefact")
 
         # ── (f) Dump du coffre : déverrouillage + parse (pur vault_manager) ──
         t = time.monotonic()
