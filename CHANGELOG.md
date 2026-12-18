@@ -1,3 +1,30 @@
+## [0.35.3] - 18 décembre 2026
+
+### 🧹 Hygiène lane verify/PRA — purge, garde workspace, URLError mid-restore
+
+- `vault verify` — **purge AVANT le pré-check disque** (C4-bis #1) :
+  `_purge_old_workspaces` passait APRÈS `build_verify_plan` — un disque
+  saturé PAR les restes de runs précédents (> 24 h) court-circuitait en
+  `error/disk` avant d'avoir purgé : chemin de récupération fermé à jamais
+  (chaque run héritait du même disque saturé). La purge passe désormais en
+  tête de run (chemin par défaut uniquement — un workdir injecté ne
+  déclenche pas de nettoyage du runtime dir) ; commentaire corrigé.
+- `vault verify` — **garde du `finally` rmtree** (C4-bis #3) : le workspace
+  n'est supprimé que s'il vit sous `_runtime_dir("verify")` ; un workdir
+  injecté hors de ce périmètre (aucun caller en prod — garde au cas où un
+  futur caller en injecte un) n'est jamais supprimé (avertissement au log).
+- `pra-restore` — **URLError mid-restore** (C2-bis #2) : `restore_app_data`
+  n'attrapait que HTTPError — une URLError au POST restore (hub tombé
+  ENTRE DEUX APPS) propageait et tuait toute la séquence. Miroir de la
+  résilience login (`_safe_ensure`) : app en échec explicite (« hub
+  injoignable — app en échec, la séquence continue ») et les apps
+  suivantes sont tentées ; la docstring `_AdminSession` devient exacte
+  pour l'appel API aussi.
+- Tests : 4 nouveaux (purge avant pré-check disque sur disque saturé,
+  workdir hors runtime dir conservé, workdir sous runtime dir toujours
+  supprimé [existant adapté au nouveau contrat], séquence PRA 3 apps avec
+  URLError sur la 2e) — 1962 passed / 7 skipped / 0 failed.
+
 ## [0.35.2] - 18 décembre 2026
 
 ### 🔑 Fix PRA — credentials admin lus dans le `.env` restauré, plus de prompt
