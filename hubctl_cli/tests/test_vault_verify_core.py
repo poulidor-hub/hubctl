@@ -24,6 +24,7 @@ from hubctl_cli.vault_verify import (
     evaluate_checks,
     new_report,
     parse_pg_restore_list,
+    pgdump_checksum_check,
     row_counts_check,
     write_marker,
 )
@@ -344,6 +345,34 @@ def test_db_snapshot_checksum_db_ko_ou_ligne_absente(monkeypatch):
     monkeypatch.setattr(vault_verify.subprocess, "run",
                         lambda cmd, **k: _sp.CompletedProcess(cmd, 0, stdout="", stderr=""))
     assert vault_verify._db_snapshot_checksum("uuid") is None
+
+
+# ── pgdump_checksum_check : checksum du dump via le manifest snapshot ──
+
+def test_pgdump_checksum_match_produit_ok():
+    """Manifest snapshot avec checksums.pg_dump == sha256 du dump extrait
+    → ok (producteur HUB_base ≥ 3.137.2 : checksum persisté à la création)."""
+    manifest = {"version": "1.0", "checksums": {"pg_dump": "a" * 64}}
+    assert pgdump_checksum_check(manifest, "a" * 64) == "ok"
+
+
+def test_pgdump_checksum_mismatch_produit_fail():
+    """Dump extrait ≠ manifest.checksums.pg_dump → fail (artefact corrompu),
+    verdict global dégradé en fail (evaluate_checks, jamais un pass
+    silencieux sur un dump altéré)."""
+    manifest = {"version": "1.0", "checksums": {"pg_dump": "a" * 64}}
+    status = pgdump_checksum_check(manifest, "b" * 64)
+    assert status == "fail"
+    assert evaluate_checks({"checksum_pgdump": status}) == "fail"
+
+
+def test_pgdump_checksum_cle_absente_ou_manifest_absent_produit_skipped():
+    """Snapshots anciens (pré-3.137.2, manifest {} ou sans la clé) et
+    manifest absent du tar → skipped : checksum indisponible ≠ dump cassé
+    (taxonomie — skipped ne dégrade jamais le verdict)."""
+    assert pgdump_checksum_check({"version": "1.0", "checksums": {}}, "a" * 64) == "skipped"
+    assert pgdump_checksum_check({"version": "1.0"}, "a" * 64) == "skipped"
+    assert pgdump_checksum_check(None, "a" * 64) == "skipped"
 
 
 # ── Nettoyage du workspace horodaté (fix review round 1) ──

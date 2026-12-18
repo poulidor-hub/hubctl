@@ -1,3 +1,24 @@
+## [0.35.4] - 18 décembre 2026
+
+### 🔏 Vérification du checksum du pgdump (chaîne consommateur C4-bis)
+
+- `vault verify` — **checksum du pgdump via le manifest snapshot** : le
+  skip en dur (`checksum_pgdump: skipped`) part — HUB_base 3.137.2
+  persiste désormais `checksums.pg_dump` (sha256 du
+  `postgres/full_dump.pgdump`) dans le `manifest.json` à la racine du
+  tar. Après extraction, hubctl lit le manifest et compare : match →
+  `ok` ; mismatch → `fail` (artefact corrompu, verdict dégradé en fail)
+  ; manifest absent ou clé absente (snapshots anciens, pré-3.137.2) →
+  `skipped`. JAMAIS bloquant : toute erreur de lecture (manifest
+  illisible, dump absent) → étape `skipped` + avertissement, le run
+  continue. Nouveau cœur pur `pgdump_checksum_check` (testable sans
+  docker) ; HUB_base ≥ 3.137.2 requis pour activer le check — sinon
+  `skipped` (comportement 0.35.3 conservé).
+- Tests : 3 nouveaux dans `test_vault_verify_core.py` (match → ok,
+  mismatch → fail + verdict dégradé, clé absente / manifest absent →
+  skipped). Le test docker bout-en-bout reste inchangé (son fixture simule
+  un snapshot ancien sans manifest → skipped).
+
 ## [0.35.3] - 18 décembre 2026
 
 ### 🧹 Hygiène lane verify/PRA — purge, garde workspace, URLError mid-restore
