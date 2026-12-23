@@ -1,3 +1,8 @@
+## [0.35.6] - 23 décembre 2026
+
+### ⚡ Intégration continue
+- Test d'installation rendu indépendant de la version de `docker compose` de l'hôte : la CI exécute la suite complète sur un runner standard.
+
 ## [0.35.5] - 23 décembre 2026
 
 ### ⚡ Débogage et dépendances
