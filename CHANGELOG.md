@@ -1,3 +1,11 @@
+## [0.37.0] - 23 décembre 2026
+
+### ⚡ Mode rebuild du moteur — bouton « Rebuild » de la vue Mises à jour (flag `rebuild` sur `POST /jobs`)
+- `rebuild: true` (bool validé côté démon, repris dans `request` du job) : le court-circuit `already_up_to_date` est sauté — le moteur refait workspace/env/build/bascule sur le code en place ; tags de rollback avant build et porte de santé inchangés (rollback auto conservé).
+- Repli socle du rebuild : images `poulidor/socle-*:<pin>` absentes du démon local → socle courant (tête du vivant, sans fetch, ruling T6) et `APP_SOCLE_VERSION` du `.env` final ré-épinglé — le plan porte `socle.rebuild_realigned` + `orig_pin`, rendu « réaligné par rebuild (images de <pin> absentes) ». Sans le flag, comportement update strictement inchangé (régression verrouillée par tests).
+- CLI : `hubctl app rebuild <slug> [--yes]` (même chemin que la mise à jour + flag).
+- Validé en atelier (clones DB, prod intacte) : trois apps fines épinglées 2.48.1, reconstruites sur le socle courant 2.51.0 → 3/3 healthy (santé, M2M/JWKS, zéro traceback). Suite : 2117 passed, 7 skipped.
+
 ## [0.36.1] - 23 décembre 2026
 
 ### ⚡ Intégration continue
