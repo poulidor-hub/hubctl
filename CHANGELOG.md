@@ -1,7 +1,22 @@
 ## [0.35.6] - 23 décembre 2026
 
-### ⚡ Intégration continue
-- Test d'installation rendu indépendant de la version de `docker compose` de l'hôte : la CI exécute la suite complète sur un runner standard.
+### ⚡ Intégration continue — suite hermétique à la toolchain docker de l'hôte
+- Les sondes `_compose_version`/`_buildx_version` (`park_checks`) sont
+  simulées à leur source par une garde autouse du conftest de la suite
+  (combo conforme 5.8.1 + 0.39.1) : sur le runner GitHub (compose v5.1.3,
+  buildx v0.39.1), le finding `toolchain.compose` du précheck fuyait dans
+  la sortie d'install/doctor/status/categorize/atelier/update/meta et
+  faisait échouer ~22 tests qui supposent une sortie propre ; en local un
+  compose ≥ 5.7.0 rendait les mêmes tests verts — suite non hermétique
+  (run 51232404586). L'installation elle-même est rendue indépendante de
+  la toolchain de l'hôte, comme le reste de la suite.
+- Le comportement RÉEL du finding reste couvert : `TestToolchain`
+  (test_park_checks, combos du brief par cas + tests des helpers qui
+  réinstallent les vraies fonctions depuis des captures à l'import),
+  `_patch_precheck_env` (test_actions : ⚠ non bloquant, ℹ préventif,
+  silences) et un test dédié « hôte en retard » dans test_app_install qui
+  prouve le ⚠ rendu avant le clone, non bloquant, sans tache sur le
+  verdict.
 
 ## [0.35.5] - 23 décembre 2026
 
