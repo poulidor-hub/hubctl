@@ -626,6 +626,40 @@ def test_update_app_dry_run_auto_approves(tmp_path, monkeypatch):
     assert fake.created[0]["auto_approve"] is True and fake.approved is False
 
 
+def test_cli_app_rebuild_submits_rebuild_flag(tmp_path, monkeypatch):
+    """``hubctl app rebuild <slug>`` : la demande du job est celle d'une
+    update (mode, identité résolue) avec ``rebuild: true`` — le court-circuit
+    « déjà à jour » sera sauté côté moteur."""
+    fx = helpers.make_app_parc(tmp_path)
+    _park(monkeypatch, fx)
+    sent = []
+    out = _console()
+    rc = actions.action_rebuild_app_via_engine(out, "monapp",
+                                               client=_spy_client(sent),
+                                               yes=True)
+    assert rc == 0
+    assert len(sent) == 1
+    assert sent[0]["kind"] == "app" and sent[0]["subject"] == "monapp"
+    assert sent[0]["request"]["mode"] == "update"
+    assert sent[0]["request"]["rebuild"] is True
+    assert sent[0]["request"]["identity"] == helpers.identity_request_of(fx)
+
+
+def test_app_rebuild_refuses_workshop_before_submission(tmp_path, monkeypatch):
+    """Un atelier actif sur la cible : même refus que l'update — AVANT toute
+    soumission, retour 1, le moteur n'est jamais sollicité."""
+    fx = helpers.make_app_parc(tmp_path)
+    (fx.app_dir / ".workshop.env").write_text("X=1\n")
+    _park(monkeypatch, fx)
+    sent = []
+    out = _console()
+    rc = actions.action_rebuild_app_via_engine(out, "monapp",
+                                               client=_spy_client(sent),
+                                               yes=True)
+    assert rc == 1 and sent == []
+    assert "atelier" in _console_text(out)
+
+
 # ── action_rollback : retour manuel (livraison 5, tâche 5) ──
 # L'origine vient du JOURNAL du démon (GET /jobs?compact=1), jamais de la
 # table miroir du Hub ; --confirm est exigé sans prompt en plus (ruling 4) ;

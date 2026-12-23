@@ -482,6 +482,27 @@ def test_cli_parser_has_app_and_apps_scan(capsys):
     assert "hubctl update apps-scan" in help_text
 
 
+def test_cli_parser_app_rebuild_dispatches(monkeypatch):
+    """``hubctl app rebuild <slug>`` : reconnu par le parseur et branché sur
+    ``action_rebuild_app_via_engine`` (le chemin update avec rebuild=True) ;
+    ``--yes`` et le ``--dry-run`` GLOBAL sont propagés."""
+    from hubctl_cli import actions
+
+    seen: dict = {}
+
+    def fake_rebuild(console, slug, *, dry_run=False, yes=False, **_kw):
+        seen.update(slug=slug, dry_run=dry_run, yes=yes)
+        return 0
+
+    monkeypatch.setattr(actions, "action_rebuild_app_via_engine", fake_rebuild)
+    monkeypatch.setattr(m, "_resolve_mode", lambda args: "prod")
+    assert m.main(["app", "rebuild", "monapp", "--yes"]) == 0
+    assert seen == {"slug": "monapp", "dry_run": False, "yes": True}
+    seen.clear()
+    assert m.main(["--dry-run", "app", "rebuild", "monapp", "--yes"]) == 0
+    assert seen == {"slug": "monapp", "dry_run": True, "yes": True}
+
+
 # ── Livraison 5 : `hubctl rollback {hub,<slug>} [--confirm] [--yes]` ─────────
 
 

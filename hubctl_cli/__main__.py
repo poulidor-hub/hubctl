@@ -414,6 +414,7 @@ def build_parser() -> argparse.ArgumentParser:
         "app", add_help=False, help="Installer ou supprimer une application du parc",
         description="Commandes relatives aux applications du parc :\n"
                     "  hubctl app install <url-git>…\n"
+                    "  hubctl app rebuild <slug>\n"
                     "  hubctl app remove <slug>")
     _aide_fr(app_parser)
     app_sub = app_parser.add_subparsers(dest="app_command", metavar="COMMANDE")
@@ -485,6 +486,34 @@ def build_parser() -> argparse.ArgumentParser:
     remove_parser.add_argument(
         "--dry-run", dest="remove_dry_run", action="store_true",
         help="Afficher le plan sans rien exécuter")
+
+    rebuild_parser = app_sub.add_parser(
+        "rebuild", add_help=False,
+        help="Reconstruire une app sur le code déjà installé : job update avec "
+             "rebuild (court-circuit « déjà à jour » sauté)",
+        description=(
+            "Reconstruction d'une application du parc par le moteur de mise à "
+            "jour.\n\n"
+            "Soumet un job de mise à jour avec ``rebuild: true`` : le plan "
+            "habituel (socle → .env → build → bascule → porte de santé) est "
+            "construit et soumis à approbation même si le dépôt est déjà à la "
+            "cible — c'est le remède au « ⚠ tourne vX — rebuild requis » de la "
+            "vue Mises à jour. Si les images du socle épinglé (APP_SOCLE_VERSION) "
+            "sont absentes de l'hôte, le socle COURANT est utilisé et le .env "
+            "ré-épinglé à sa version.\n\n"
+            "Un atelier actif sur l'app refuse la commande avant toute "
+            "soumission.\n\n"
+            "Code de sortie : 0 si l'app est reconstruite et saine ; 1 échec ; "
+            "2 confirmation refusée ; 3 retour arrière automatique ; 4 moteur "
+            "injoignable (ou ancien démon)."),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    _aide_fr(rebuild_parser)
+    rebuild_parser.add_argument(
+        "slug", metavar="SLUG",
+        help="Slug de l'app à reconstruire (dossier APPS/<slug>)")
+    rebuild_parser.add_argument(
+        "--yes", dest="rebuild_yes", action="store_true",
+        help="Approuver le plan sans confirmation")
 
     # socle — build local des images de base, statut flotte
     socle_parser = sub.add_parser("socle", help="Socle HUBsocle : build des images de base, statut flotte")
@@ -993,6 +1022,20 @@ def _run(args) -> int:
     if args.command == "app":
         from rich.console import Console as RichConsole
         console = RichConsole()
+        if args.app_command == "rebuild":
+            # Reconstruction d'une app (vue Mises à jour, « rebuild requis ») :
+            # le chemin update avec rebuild=True — le moteur saute le
+            # court-circuit « déjà à jour ». Le plan reste la confirmation.
+            try:
+                return actions.action_rebuild_app_via_engine(
+                    console, args.slug, dry_run=global_dry_run,
+                    yes=args.rebuild_yes)
+            except KeyboardInterrupt:
+                print("\n❌ Interrompu.")
+                return 130
+            except Exception as e:
+                print(f"❌ app rebuild a échoué : {e}")
+                return 1
         if args.app_command == "remove":
             _resolve_mode(args)
             interactive = _interactive()
@@ -1011,6 +1054,7 @@ def _run(args) -> int:
             console.print("[yellow]hubctl app requiert une sous-commande — rien n'a été exécuté.[/yellow]")
             console.print("[bold]Usage :[/bold]")
             console.print("  hubctl app install <url-git> [url-git…] [--no-deps] [--yes]")
+            console.print("  hubctl app rebuild <slug> [--yes]")
             console.print("  hubctl app remove <slug> [--yes] [--dry-run]")
             return 2
         _resolve_mode(args)
