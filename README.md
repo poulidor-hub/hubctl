@@ -111,12 +111,13 @@ interactif (cron, pipe), hubctl affiche l'état du hub puis quitte.
 
 ## Tests
 
-Depuis un clone frais, avec un venv dédié (l'extra `dev` apporte pytest) :
+Depuis un clone frais, avec un venv dédié (l'extra `dev` apporte pytest et
+pytest-asyncio) — cœur et agent de debug :
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e hubctl_cli[dev]
-pytest hubctl_cli/tests -q
+pytest hubctl_cli/tests hubctl_cli/debug_agent/tests -q
 ```
 
 ## Pour aller plus loin

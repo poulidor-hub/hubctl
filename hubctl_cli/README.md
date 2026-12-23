@@ -300,12 +300,12 @@ dans le dépôt mais ne sont plus joués au démarrage.
 ## Tests
 
 Depuis la racine du dépôt, après un clone frais (venv dédié, l'extra `dev`
-apporte pytest) :
+apporte pytest et pytest-asyncio) — cœur et agent de debug :
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e hubctl_cli[dev]
-pytest hubctl_cli/tests -q
+pytest hubctl_cli/tests hubctl_cli/debug_agent/tests -q
 ```
 
 ## PRA — Kit de secours et restauration
