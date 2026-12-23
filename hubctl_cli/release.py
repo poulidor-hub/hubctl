@@ -42,6 +42,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -754,6 +755,499 @@ def check_commit_scope(root: Path, layout: Layout) -> Finding:  # C11
         remedy=" ; ".join(remedy_bits))
 
 
+# ── commandes mutantes : bump, pointer, archive ───────────────────────────
+
+# dépôt affiché des sous-modules du méta (même table que
+# scripts/sync-parc-version.sh : badges README du méta)
+SUBMODULE_DISPLAY = {
+    "HUB_base": "HUB",
+    "HUBsocle": "HUBsocle",
+    "HUBapp_TEMPLATE_base": "HUBapp-template",
+    "HUBCSS": "HUBCSS",
+    "hubctl_src": "hubctl",
+    "hub-mcp": "hub-mcp",
+}
+
+
+def _check_regression(root: Path, layout: Layout, target: str) -> Finding:  # C9
+    """La cible ne régresse pas derrière origin/main (lecture du
+    remote-tracking, sans fetch : le mainteneur a poussé sa release)."""
+    r = _run("git", "show", f"origin/main:{layout.source}", cwd=root)
+    if r.returncode != 0:
+        return _info("release.regression",
+                     "origin/main inconnu — régression non vérifiable "
+                     "(premier push ?)")
+    text = r.stdout
+    if layout.kind == "E":
+        m = re.search(r'(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"', text)
+        origin = m.group(1) if m else None
+    elif layout.kind == "F":
+        m = re.search(r'"version"\s*:\s*"(\d+\.\d+\.\d+)"', text)
+        origin = m.group(1) if m else None
+    else:
+        origin = text.strip() or None
+    if origin is None or not SEMVER_RE.match(origin):
+        return _info("release.regression",
+                     "source sur origin/main illisible — régression non "
+                     "vérifiable")
+    if _vkey(target) < _vkey(origin):
+        return Finding(
+            check="release.regression", ok=False,
+            detail=f"cible {target} < origin/main {origin} — régression",
+            remedy="git pull (origin a une release que vous n'avez pas) ou "
+                   "choisissez un numéro plus grand")
+    return Finding(check="release.regression", ok=True,
+                   detail=f"cible {target} ≥ origin/main {origin}")
+
+
+def _check_collision(root: Path, target: str) -> Finding:  # C10
+    """La cible n'existe dans aucun CHANGELOG (courant ni archive, R5)."""
+    taken: list[str] = []
+    for path in _changelog_paths(root):
+        if path.is_file() and any(v == target
+                                  for v, _ in _entries(path.read_text(encoding="utf-8"))):
+            taken.append(path.name)
+    if taken:
+        return Finding(
+            check="release.collision", ok=False,
+            detail=f"{target} figure déjà dans {' et '.join(taken)}",
+            remedy="choisissez un autre numéro (double bump ?)")
+    return Finding(check="release.collision", ok=True,
+                   detail=f"{target} libre (CHANGELOG et archive)")
+
+
+def _write_version_file(path: Path, target: str) -> None:
+    path.write_text(f"{target}\n", encoding="utf-8")
+
+
+def _run_tool(args: list[str], cwd: Path) -> Finding:
+    """Délégation à l'outil natif du type. Un Finding problème si échec."""
+    r = _run(*args, cwd=cwd)
+    if r.returncode == 0:
+        return Finding(check="release.writer", ok=True,
+                       detail=f"outil natif : {' '.join(args[1:])}")
+    reason = (r.stderr.strip().splitlines() or r.stdout.strip().splitlines()
+              or ["?"])[-1]
+    return Finding(
+        check="release.writer", ok=False,
+        detail=f"échec de {' '.join(args[1:])} (rc {r.returncode}) : {reason}",
+        remedy="corrigez la cause puis relancez hubctl release bump "
+               "(état partiel : entrée déjà insérée)")
+
+
+def _version_at_pointer(root: Path, path: str) -> str | None:
+    """Version du sous-module AU GITLINK (index d'abord — l'algorithme de
+    version_au_pointeur, sync-parc-version.sh)."""
+    sha = _recorded_gitlink(root, path)
+    if sha is None:
+        return None
+    sub = root / path
+    for cmd in (["git", "show", f"{sha}:VERSION"],
+                ["git", "show", f"{sha}:pyproject.toml"],
+                ["git", "show", f"{sha}:package.json"]):
+        r = _run(*cmd, cwd=sub)
+        if r.returncode != 0:
+            continue
+        if cmd[-1].endswith("VERSION"):
+            v = r.stdout.strip().splitlines()[0] if r.stdout.strip() else ""
+            if SEMVER_RE.match(v):
+                return v
+        else:
+            m = (re.search(r'(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"', r.stdout)
+                 if cmd[-1].endswith("pyproject.toml")
+                 else re.search(r'"version"\s*:\s*"(\d+\.\d+\.\d+)"', r.stdout))
+            if m:
+                return m.group(1)
+    return None
+
+
+def _update_submodule_badges(root: Path, changed: set[str]) -> bool:
+    """Badges sous-modules du README méta = versions aux pointeurs."""
+    readme = root / "README.md"
+    if not readme.is_file():
+        return False
+    text = readme.read_text(encoding="utf-8")
+    new_text = text
+    for path in submodule_paths(root):
+        display = SUBMODULE_DISPLAY.get(Path(path).name)
+        if display is None:
+            continue  # fork/fixture : pas de badge déclaré
+        v = _version_at_pointer(root, path)
+        if v is None:
+            continue
+        needle = f"](https://github.com/poulidor-hub/{display})"
+        lines = new_text.splitlines(keepends=True)
+        rebuilt = []
+        hit = False
+        for line in lines:
+            if needle in line:
+                hit = True
+                line = BADGE_VERSION_RE.sub(f"badge/version-{v}-blue", line)
+            rebuilt.append(line)
+        if hit:
+            new_text = "".join(rebuilt)
+            changed.add("README.md")
+    if new_text != text:
+        readme.write_text(new_text, encoding="utf-8")
+        return True
+    return False
+
+
+def _write_display(root: Path, target: str, changed: set[str]) -> None:
+    """Fichiers « version affichée » du méta (type G) : badge POULIDOR,
+    guide.js, pages data-parc-version, badges sous-modules aux pointeurs."""
+    update_badge(root, "G", target)
+    changed.add("README.md")
+    for path in display_files(root):
+        spec = DerivSpec(str(path.relative_to(root)),
+                         ((PARC_JS_VERSION_RE, PARC_ATTR_RE)
+                          if path.suffix == ".js" else (PARC_ATTR_RE,)),
+                         multiple=True)
+        if _deriv_write(path, spec, target):
+            changed.add(str(path.relative_to(root)))
+    _update_submodule_badges(root, changed)
+
+
+def _write_package_lock(path: Path, target: str) -> bool:
+    """package-lock.json : machine-generated, round-trip JSON indent 2."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    data["version"] = target
+    pkgs = data.get("packages")
+    if isinstance(pkgs, dict) and isinstance(pkgs.get(""), dict):
+        pkgs[""]["version"] = target
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return True
+
+
+def _write_source(layout: Layout, level: str, target: str) -> tuple[set[str], Finding | None]:
+    """Écrivain du type (conception §4) : l'entrée est DÉJÀ en tête.
+
+    A/B : délégation à l'outil natif (bump <n> ou --set x.y.z) ; C : hubctl
+    écrit VERSION puis resync natif ; D/E/F/G : hubctl seul."""
+    root = layout.root
+    changed: set[str] = set()
+    python = sys.executable or "python3"
+    if layout.kind == "A":
+        if SEMVER_RE.match(level):
+            _write_version_file(root / "VERSION", target)
+            changed.add("VERSION")
+            f = _run_tool([python, "sync_version.py", "sync"], root)
+        else:
+            f = _run_tool([python, "sync_version.py", "bump", level], root)
+        if f.ok:
+            changed.update({"VERSION", "INTEGRATION.md",
+                            "frontend/public/index.html"})
+        return changed, (None if f.ok else f)
+    if layout.kind == "B":
+        if SEMVER_RE.match(level):
+            f = _run_tool([python, "scripts/bump_version.py", "--set", target], root)
+        else:
+            f = _run_tool([python, "scripts/bump_version.py", level], root)
+        if f.ok:
+            changed.update({"VERSION", "frontend/package.json",
+                            "backend/main.py", ".env.example", "docs/API.md"})
+        return changed, (None if f.ok else f)
+    if layout.kind == "C":
+        _write_version_file(root / "VERSION", target)
+        changed.add("VERSION")
+        f = _run_tool([python, "scripts/sync_version.py"], root)
+        if f.ok:
+            changed.update({"backend/hub_socle/__version.py",
+                            "frontend/package.json"})
+        return changed, (None if f.ok else f)
+    if layout.kind == "D":
+        _write_version_file(root / "VERSION", target)
+        changed.add("VERSION")
+        pyproject = root / "hubctl_cli" / "pyproject.toml"
+        if pyproject.is_file():
+            _deriv_write(pyproject, DERIVATIVES["D"][0], target)
+            changed.add("hubctl_cli/pyproject.toml")
+        return changed, None
+    if layout.kind == "E":
+        text = (root / "pyproject.toml").read_text(encoding="utf-8")
+        new = PYPROJECT_VERSION_RE.sub(
+            lambda m: m.group(0).replace(m.group("v"), target), text, count=1)
+        (root / "pyproject.toml").write_text(new, encoding="utf-8")
+        changed.add("pyproject.toml")
+        return changed, None
+    if layout.kind == "F":
+        pkg = root / "package.json"
+        text = pkg.read_text(encoding="utf-8")
+        pkg.write_text(PACKAGE_VERSION_RE.sub(
+            lambda m: m.group(0).replace(m.group("v"), target), text, count=1),
+            encoding="utf-8")
+        changed.add("package.json")
+        lock = root / "package-lock.json"
+        if lock.is_file() and _write_package_lock(lock, target):
+            changed.add("package-lock.json")
+        return changed, None
+    # G
+    _write_version_file(root / "VERSION", target)
+    changed.add("VERSION")
+    _write_display(root, target, changed)
+    return changed, None
+
+
+def _expected_release_files(layout: Layout, changed: set[str],
+                            gitlinks: list[str]) -> list[str]:
+    """Le ``git add`` exact : source, CHANGELOG, dérivés, badge, gitlinks."""
+    files = {"CHANGELOG.md", layout.source}
+    files.update(spec.path for spec in DERIVATIVES[layout.kind])
+    if layout.kind == "G":
+        files.add("README.md")
+        files.update(str(p.relative_to(layout.root))
+                     for p in display_files(layout.root))
+    files.update(changed)
+    files.update(gitlinks)
+    existing = sorted(f for f in files if (layout.root / f).exists())
+    return existing
+
+
+def _bump_placeholder(version: str, titre: str | None) -> str:
+    title = titre or "À compléter"
+    return (f"## [{version}] - {_date_fr()}\n\n"
+            f"### {title}\n\n"
+            f"> ⚠️ Entrée posée par `hubctl release bump` — À compléter avant "
+            f"le commit (`hubctl release check` reste rouge tant que l'entrée "
+            f"n'est pas rédigée).\n\n---\n\n")
+
+
+def cmd_bump(root: Path, level: str, *, titre: str | None = None,
+             dry_run: bool = False) -> tuple[int, dict]:
+    """``release bump`` : gardes C1/C9/C10 → placeholder EN TÊTE → écrivain
+    du type → badge → check. Aucun commit, aucun push, aucun tag.
+
+    Retour : (rc, rapport) ; rapport = findings, files, git_add, entry.
+    Le check post-écriture est RAPPORTÉ sans faire échouer le bump : le
+    placeholder C3 y est attendu (contrat bump/check, conception §4)."""
+    root = Path(root)
+    report: dict = {"findings": [], "files": [], "git_add": [], "entry": None,
+                    "plan": None}
+    if level not in ("patch", "minor", "major") and not SEMVER_RE.match(level):
+        report["findings"].append(Finding(
+            check="release.usage", ok=False,
+            detail=f"niveau invalide : {level!r}",
+            remedy="patch | minor | major | x.y.z"))
+        return 2, report
+    layout = detect_layout(root)
+    if layout is None:
+        report["findings"].append(Finding(
+            check="release.source", ok=False,
+            detail=f"{root} : type de dépôt inconnu", remedy="voir --help"))
+        return 1, report
+    pre = preflight(root)
+    report["findings"].extend(pre)
+    if any(not f.ok for f in pre):
+        return 1, report
+    version = read_source_version(layout)
+    if version is None:
+        report["findings"].append(check_source(layout))
+        return 1, report
+    try:
+        target = bump_level(version, level)
+    except ValueError as e:
+        report["findings"].append(Finding(check="release.usage", ok=False,
+                                          detail=str(e),
+                                          remedy="patch | minor | major | x.y.z"))
+        return 2, report
+    for garde in (_check_regression(root, layout, target),
+                  _check_collision(root, target)):
+        report["findings"].append(garde)
+    if any(not f.ok for f in report["findings"]):
+        report["findings"].insert(0, Finding(
+            check="release.source", ok=True,
+            detail=f"source = {version}, cible = {target} — aucune écriture, "
+                   "gardes rouges"))
+        return 1, report
+    entry = _bump_placeholder(target, titre)
+    report["entry"] = entry
+    if dry_run:
+        planned = set()
+        if badge_file_for(root, layout.kind) is not None:
+            planned.add("README.md")
+        report["plan"] = (f"entrée insérée en tête + écriture de "
+                          f"{layout.source} = {target} + badge + dérivés\n"
+                          f"git add <fichiers ci-dessous> puis rédigez "
+                          f"l'entrée (C3) puis commit")
+        report["git_add"] = _expected_release_files(layout, planned, [])
+        return 0, report
+    insert_entry(root, target, titre=titre)
+    changed, writer_finding = _write_source(layout, level, target)
+    if writer_finding is not None:
+        report["findings"].append(writer_finding)
+        report["files"] = sorted(changed | {"CHANGELOG.md"})
+        return 1, report
+    if layout.kind != "G" and update_badge(root, layout.kind, target):
+        changed.add("README.md")
+    gitlinks: list[str] = []
+    if layout.kind == "G":
+        gitlinks = submodule_paths(root)
+    report["files"] = sorted(changed | {"CHANGELOG.md"})
+    report["git_add"] = _expected_release_files(layout, changed, gitlinks)
+    # check post-écriture : rapporté, non bloquant (placeholder attendu)
+    report["findings"].extend(run_checks(root))
+    return 0, report
+
+
+def cmd_pointer(root: Path, names: list[str],
+                *, dry_run: bool = False) -> tuple[int, dict]:
+    """``release pointer`` : gitlink(s) posés par ``update-index --cacheinfo``
+    (sha complet contrôlé par cat-file, poussé sur origin/main) puis bump
+    patch. Rien n'est écrit si un sous-module échoue aux gardes."""
+    root = Path(root)
+    report: dict = {"findings": [], "files": [], "git_add": [], "entry": None,
+                    "plan": None}
+    layout = detect_layout(root)
+    if layout is None or layout.kind != "G":
+        report["findings"].append(Finding(
+            check="release.pointer", ok=False,
+            detail=f"{root} n'est pas un méta (type G : .gitmodules + VERSION)",
+            remedy="lancez hubctl release pointer à la racine du méta"))
+        return 1, report
+    pre = preflight(root)
+    report["findings"].extend(pre)
+    if any(not f.ok for f in pre):
+        return 1, report
+    wanted: list[str] = []
+    for raw in names:
+        wanted.extend(part.strip() for part in raw.split(",") if part.strip())
+    declared = {Path(p).name: p for p in submodule_paths(root)}
+    declared.update({p: p for p in submodule_paths(root)})
+    resolved: list[tuple[str, str, str]] = []  # (path, sha, update-index cmd)
+    problems: list[Finding] = []
+    for name in wanted:
+        path = declared.get(name) or (name if name in declared.values() else None)
+        if path is None:
+            problems.append(Finding(
+                check="release.pointer", ok=False,
+                detail=f"sous-module inconnu : {name}",
+                remedy="choisissez dans .gitmodules : "
+                       + ", ".join(sorted(declared.values()))))
+            continue
+        sub = root / path
+        if not sub.is_dir():
+            problems.append(Finding(
+                check="release.pointer", ok=False,
+                detail=f"{path} : sous-module non initialisé",
+                remedy=f"git -C {root} submodule update --init {path}"))
+            continue
+        sha = _git_out("git", "rev-parse", "HEAD", cwd=sub)
+        if not sha or _run("git", "cat-file", "-e", f"{sha}^{{commit}}",
+                           cwd=sub).returncode != 0:
+            problems.append(Finding(
+                check="release.pointer", ok=False,
+                detail=f"{path} : HEAD illisible",
+                remedy=f"vérifiez git -C {sub} status"))
+            continue
+        tip = _git_out("git", "rev-parse", "origin/main", cwd=sub)
+        if tip is None:
+            problems.append(Finding(
+                check="release.pointer", ok=False,
+                detail=f"{path} : origin/main inconnu",
+                remedy=f"git -C {sub} fetch origin"))
+            continue
+        if _run("git", "merge-base", "--is-ancestor", sha, tip,
+                cwd=sub).returncode != 0:
+            problems.append(Finding(
+                check="release.pointer", ok=False,
+                detail=f"{path} : sha {sha[:7]} pas sur origin/main",
+                remedy=f"git -C {sub} push origin HEAD:main"))
+            continue
+        resolved.append((path, sha,
+                         f"git update-index --cacheinfo 160000,{sha},{path}"))
+    if problems:
+        report["findings"].extend(problems)
+        return 1, report
+    if dry_run:
+        report["plan"] = "\n".join(cmd for _, _, cmd in resolved)
+        rc, bump_report = cmd_bump(root, "patch", dry_run=True)
+        report["findings"].extend(bump_report["findings"])
+        report["entry"] = bump_report["entry"]
+        report["git_add"] = [p for p in bump_report["git_add"]
+                             if p != "VERSION"] + [p for p, _, _ in resolved]
+        return rc, report
+    for path, sha, _cmd in resolved:
+        _run("git", "update-index", "--add", "--cacheinfo",
+             f"160000,{sha},{path}", cwd=root)
+    rc, bump_report = cmd_bump(root, "patch")
+    report["findings"].extend(bump_report["findings"])
+    report["files"] = sorted(set(bump_report["files"])
+                             | {p for p, _, _ in resolved})
+    report["git_add"] = sorted(set(bump_report["git_add"])
+                               | {p for p, _, _ in resolved})
+    report["entry"] = bump_report["entry"]
+    return rc, report
+
+
+def cmd_archive(root: Path, *, dry_run: bool = False) -> tuple[int, dict]:
+    """``release archive`` (conception §5.2) : CHANGELOG.md > 100 Ko → garder
+    les entrées récentes jusqu'à 50 Ko, le reste va SOUS le titre de
+    CHANGELOG-ARCHIVE.md, en-têtes recopiés tels quels, lien en bas (R5).
+    Commit à part (R4) — hubctl ne committe jamais."""
+    root = Path(root)
+    report: dict = {"findings": [], "files": [], "moved": 0, "plan": None}
+    path = root / "CHANGELOG.md"
+    if not path.is_file():
+        report["findings"].append(Finding(
+            check="release.archive", ok=False, detail="CHANGELOG.md absent",
+            remedy="rien à archiver"))
+        return 1, report
+    text = path.read_text(encoding="utf-8")
+    size = path.stat().st_size
+    entries = _entries(text)
+    header = text[:HEAD_ENTRY_RE.search(text).start()] \
+        if entries else text
+    if size <= ARCHIVE_THRESHOLD or not entries:
+        report["findings"].append(_info(
+            "release.archive",
+            f"rien à archiver ({size // 1024} Ko ≤ 100 Ko)" if entries
+            else "CHANGELOG.md sans entrée — rien à archiver"))
+        return 0, report
+    kept: list[tuple[str, str]] = []
+    total = len(header)
+    for item in entries:
+        if not kept or total + len(item[1]) <= ARCHIVE_TARGET:
+            kept.append(item)
+            total += len(item[1])
+        else:
+            break
+    moved = entries[len(kept):]
+    if not moved:
+        report["findings"].append(_info(
+            "release.archive",
+            "l'entrée de tête seule dépasse la cible — archivage manuel requis"))
+        return 0, report
+    report["moved"] = len(moved)
+    report["files"] = ["CHANGELOG.md", ARCHIVE_NAME]
+    moved_block = "".join(b for _, b in moved)
+    link = (f"\n---\n\n_Historique plus ancien : "
+            f"[{ARCHIVE_NAME}]({ARCHIVE_NAME})_\n")
+    kept_text = header + "".join(b for _, b in kept) + link
+    archive_path = root / ARCHIVE_NAME
+    title = f"# CHANGELOG — archive\n\n"
+    if dry_run:
+        report["plan"] = (f"{len(moved)} entrée(s) → {ARCHIVE_NAME} (sous le "
+                          f"titre) ; {len(kept)} entrée(s) gardées + lien")
+        return 0, report
+    if archive_path.is_file():
+        arch = archive_path.read_text(encoding="utf-8")
+        m = re.search(r"(?m)^# .*?\n", arch)
+        insert_at = m.end() if m else 0
+        sep = "\n" if insert_at < len(arch) and arch[insert_at] != "\n" else ""
+        arch = arch[:insert_at] + sep + moved_block + arch[insert_at:]
+    else:
+        arch = title + moved_block
+    archive_path.write_text(arch, encoding="utf-8")
+    path.write_text(kept_text, encoding="utf-8")
+    report["git_add"] = ["CHANGELOG.md", ARCHIVE_NAME]
+    return 0, report
+
+
 # ── codes de sortie et rendu ──────────────────────────────────────────────
 
 
@@ -826,4 +1320,50 @@ def run_cli(args, console=None) -> int:
                         [Finding(**f) for f in p["findings"]])
         return rc
 
-    raise NotImplementedError(f"release {cmd} : vague suivante (bump, pointer, archive)")
+    if cmd == "bump":
+        rc, rep = cmd_bump(root, args.level, titre=getattr(args, "titre", None),
+                           dry_run=bool(getattr(args, "dry_run", False)))
+        _render_mutation(con, f"release bump {args.level}", root, rep)
+        return rc
+
+    if cmd == "pointer":
+        rc, rep = cmd_pointer(root, list(args.submodules),
+                              dry_run=bool(getattr(args, "dry_run", False)))
+        _render_mutation(con, "release pointer", root, rep)
+        return rc
+
+    if cmd == "archive":
+        rc, rep = cmd_archive(root, dry_run=bool(getattr(args, "dry_run", False)))
+        _render_mutation(con, "release archive", root, rep)
+        return rc
+
+    # pas de sous-commande : usage
+    con.print("[yellow]hubctl release requiert une sous-commande :[/yellow]")
+    con.print("  [bold]check[/bold]   C1–C8 (+C11 avec --staged) — lecture seule")
+    con.print("  [bold]bump[/bold]    placeholder en tête + bump gardé (aucun commit)")
+    con.print("  [bold]pointer[/bold] gitlink(s) méta posés + bump patch")
+    con.print("  [bold]archive[/bold] CHANGELOG.md > 100 Ko → CHANGELOG-ARCHIVE.md")
+    return 2
+
+
+def _render_mutation(con, title: str, root: Path, report: dict) -> None:
+    """Rendu des commandes mutantes : gardes, plan, git add exact."""
+    con.print(f"[bold]{title} — {root}[/bold]")
+    if report.get("plan"):
+        con.print(f"[cyan]plan (dry-run) :[/cyan]\n{report['plan']}")
+    for f in report.get("findings", []):
+        mark = ("[cyan]ℹ[/cyan]" if f.info
+                else "[green]✓[/green]" if f.ok else "[red]✗[/red]")
+        line = f"{mark} {f.check} — {f.detail}"
+        if not f.ok and f.remedy:
+            line += f"\n    [yellow]remède : {f.remedy}[/yellow]"
+        con.print(line)
+    if report.get("entry") and not report.get("plan"):
+        con.print("[cyan]entrée posée en tête — rédigez-la puis "
+                  "relancez `hubctl release check` (C3 rouge jusqu'à rédaction)"
+                  "[/cyan]")
+    if report.get("git_add"):
+        con.print("[bold]à commiter :[/bold] `git add "
+                  + " ".join(report["git_add"]) + "`")
+        con.print("[dim]aucun commit, aucun push, aucun tag : la release reste "
+                  "un geste du mainteneur.[/dim]")

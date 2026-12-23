@@ -153,6 +153,72 @@ def build_parser() -> argparse.ArgumentParser:
     engine_run_parser.add_argument("job_id", metavar="JOB_ID",
                                    help="Identifiant du job (~/.config/hubctl/journal/<id>/)")
 
+    # release — gardes de version du parc (chantier T3, option A)
+    release_parser = sub.add_parser(
+        "release",
+        help="Gardes de version du parc : check, bump, pointer, archive",
+        description=(
+            "Gardes de version (conception T3 : contrôles C1–C11).\n"
+            "\n"
+            "Formes :\n"
+            "  hubctl release check [--root D] [--all] [--staged] [--strict] [--json]\n"
+            "  hubctl release bump <patch|minor|major|x.y.z> [--root D] "
+            "[--titre T] [--dry-run]\n"
+            "  hubctl release pointer <sous-module>[,…] [--root D] [--dry-run]\n"
+            "  hubctl release archive [--root D] [--dry-run]\n"
+            "\n"
+            "check : C1 source x.y.z, C2 tête du CHANGELOG, C3 placeholder, "
+            "C4 ordre (informationnel — bloquant avec --strict), C5 dérivés, "
+            "C6 badge, C7 affichage + C8 pointeurs (méta), C11 périmètre du "
+            "commit avec --staged. bump : gardes C9/C10 puis placeholder en "
+            "tête, écrivain natif du type, badge — AUCUN commit/push/tag. "
+            "pointer : gitlink(s) posés par update-index --cacheinfo (sha "
+            "poussé sur origin/main), puis bump patch. archive : > 100 Ko → "
+            "CHANGELOG-ARCHIVE.md (commit à part, R4)."),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    release_sub = release_parser.add_subparsers(dest="release_command")
+    release_check = release_sub.add_parser(
+        "check", help="Contrôles de cohérence version/CHANGELOG/badge/pointeurs "
+                      "(lecture seule)")
+    release_check.add_argument("--root", type=Path, default=None, metavar="D",
+                               help="dépôt contrôlé (défaut : répertoire courant)")
+    release_check.add_argument("--all", dest="release_all", action="store_true",
+                               help="le méta et ses sous-modules (via .gitmodules)")
+    release_check.add_argument("--staged", action="store_true",
+                               help="contrôle aussi C11 : périmètre du commit "
+                                    "staged (à lancer juste avant le commit)")
+    release_check.add_argument("--strict", action="store_true",
+                               help="rend C4 (ordre du CHANGELOG) bloquant")
+    release_check.add_argument("--json", dest="as_json", action="store_true",
+                               help="sortie machine (CI)")
+    release_bump = release_sub.add_parser(
+        "bump", help="Placeholder EN TÊTE + bump gardé + badge — aucun commit")
+    release_bump.add_argument("level", metavar="patch|minor|major|x.y.z",
+                              help="niveau de bump annoncé (jamais déduit)")
+    release_bump.add_argument("--root", type=Path, default=None, metavar="D",
+                              help="dépôt contrôlé (défaut : répertoire courant)")
+    release_bump.add_argument("--titre", default=None, metavar="T",
+                              help="titre de section de l'entrée placeholder")
+    release_bump.add_argument("--dry-run", action="store_true",
+                              help="affiche l'entrée et les fichiers, n'écrit rien")
+    release_pointer = release_sub.add_parser(
+        "pointer", help="Gitlink(s) méta posés (sha poussé sur origin/main), "
+                        "puis bump patch")
+    release_pointer.add_argument("submodules", nargs="+",
+                                 metavar="SOUS-MODULE[,…]",
+                                 help="sous-module(s) du méta (nom ou chemin)")
+    release_pointer.add_argument("--root", type=Path, default=None, metavar="D",
+                                 help="racine du méta (défaut : répertoire courant)")
+    release_pointer.add_argument("--dry-run", action="store_true",
+                                 help="affiche les commandes, n'écrit rien")
+    release_archive = release_sub.add_parser(
+        "archive", help="CHANGELOG.md > 100 Ko → garder 50 Ko d'entrées "
+                        "récentes, le reste dans CHANGELOG-ARCHIVE.md")
+    release_archive.add_argument("--root", type=Path, default=None, metavar="D",
+                                 help="dépôt contrôlé (défaut : répertoire courant)")
+    release_archive.add_argument("--dry-run", action="store_true",
+                                 help="affiche le plan, n'écrit rien")
+
     # doctor — diagnostic des clones du parc
     doctor_parser = sub.add_parser(
         "doctor",
@@ -720,6 +786,20 @@ def _run(args) -> int:
                                    yes=args.rollback_yes)
         except Exception as e:
             print(f"❌ rollback a echoue : {e}")
+            return 1
+
+    if args.command == "release":
+        # Gardes de version (T3) : lecture seule (check) ou écritures
+        # gardées sans commit (bump/pointer/archive). Le dispatch reste
+        # minimal : tout vit dans release.run_cli.
+        from hubctl_cli import release
+        try:
+            return release.run_cli(args)
+        except KeyboardInterrupt:
+            print("\n❌ Interrompu.")
+            return 130
+        except Exception as e:
+            print(f"❌ release a échoué : {e}")
             return 1
 
     if args.command == "doctor":

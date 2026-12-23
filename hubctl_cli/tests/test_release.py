@@ -24,10 +24,13 @@ import shutil
 import subprocess
 import uuid
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
 from hubctl_cli import release
+from hubctl_cli.__main__ import build_parser
+from hubctl_cli import __main__ as m
 from hubctl_cli.park_checks import Finding
 
 # Fixtures de dépôts sous /tmp/opencode (jamais le parc réel).
@@ -806,3 +809,350 @@ def test_check_all_en_json_couvre_meta_et_sous_module(capsys):
     assert isinstance(payload, list) and len(payload) == 2
     kinds = {r["kind"] for r in payload}
     assert kinds == {"G", "E"}
+
+
+# ── vague 3 : bump, pointer, archive, branchement CLI ────────────────────
+
+
+def _snap(root: Path, exclude: str | None = None) -> dict[str, bytes]:
+    out = {}
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or ".git" in p.parts:
+            continue
+        rel = str(p.relative_to(root))
+        if exclude and rel.startswith(exclude):
+            continue
+        out[rel] = p.read_bytes()
+    return out
+
+
+# ── bump : garde et écriture ─────────────────────────────────────────────
+
+
+def test_bump_type_d_minor_flux_complet():
+    root = make_type_d("bump-d")
+    rc, report = release.cmd_bump(root, "minor")
+    assert rc == 0
+    assert (root / "VERSION").read_text().strip() == "0.36.0"
+    pyproject = (root / "hubctl_cli/pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.36.0"' in pyproject
+    assert "badge/version-0.36.0-blue" in (root / "README.md").read_text(encoding="utf-8")
+    cl = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert cl.startswith("## [0.36.0]"), "l'entrée placeholder est EN TÊTE"
+    assert "À compléter" in cl
+    checks = _checks(report["findings"])
+    assert not checks["release.changelog-placeholder"].ok, \
+        "bump pose un placeholder que check refuse (contrat)"
+    assert checks["release.source"].ok and checks["release.badge"].ok \
+        and checks["release.derivatives"].ok
+    assert sorted(report["git_add"]) == [
+        "CHANGELOG.md", "README.md", "VERSION", "hubctl_cli/pyproject.toml"]
+
+
+def test_bump_sort_zero_malgre_le_placeholder_attendu():
+    """C3 rouge après bump est le contrat (placeholder à rédiger) — le bump,
+    lui, a réussi : rc 0."""
+    root = make_type_d("bump-rc")
+    rc, _ = release.cmd_bump(root, "patch")
+    assert rc == 0
+
+
+def test_bump_refuse_si_origin_en_avance_c9():
+    root = make_type_d("bump-c9")
+    before = _snap(root)
+    (root / "VERSION").write_text("0.37.0\n", encoding="utf-8")
+    git("commit", "-am", "origin pousse 0.37.0", cwd=root)
+    git("push", "-q", "origin", "HEAD:main", cwd=root)
+    git("reset", "--hard", "HEAD~1", cwd=root)
+    rc, report = release.cmd_bump(root, "minor")  # cible 0.36.0 < origin 0.37.0
+    assert rc == 1
+    assert _snap(root) == before, "aucune écriture avant gardes rouges"
+    assert any(not f.ok and f.check == "release.regression" for f in report["findings"])
+
+
+def test_bump_refuse_collision_c10():
+    root = make_type_d("bump-c10")
+    cl = changelog(["0.35.7", "0.36.0", "0.35.5"])  # 0.36.0 déjà pris
+    (root / "CHANGELOG.md").write_text(cl, encoding="utf-8")
+    rc, report = release.cmd_bump(root, "minor")
+    assert rc == 1
+    assert any(not f.ok and f.check == "release.collision"
+               for f in report["findings"])
+    assert "0.36.0" in report["findings"][1].detail or \
+        any("0.36.0" in f.detail for f in report["findings"])
+
+
+def test_bump_lit_aussi_l_archive_pour_la_collision():
+    """R5 : C10 cherche le numéro dans CHANGELOG.md ET l'archive."""
+    root = make_type_d("bump-c10-arch")
+    (root / "CHANGELOG-ARCHIVE.md").write_text(
+        "# archive\n\n" + changelog(["0.36.0", "0.35.5"]), encoding="utf-8")
+    rc, report = release.cmd_bump(root, "minor")
+    assert rc == 1
+    assert any(not f.ok and f.check == "release.collision"
+               for f in report["findings"])
+
+
+def test_bump_dry_run_necrit_rien():
+    root = make_type_d("bump-dry")
+    before = _snap(root)
+    rc, report = release.cmd_bump(root, "minor", dry_run=True)
+    assert rc == 0
+    assert _snap(root) == before
+    assert report["entry"] and "0.36.0" in report["entry"]
+
+
+def test_bump_type_a_delegue_a_l_outil_natif():
+    root = make_type_a("bump-a")
+    rc, report = release.cmd_bump(root, "minor")
+    assert rc == 0, [f.detail for f in report["findings"] if not f.ok]
+    assert (root / "VERSION").read_text().strip() == "3.150.0"
+    # le STUB sync_version.py a tourné (dérivés resynchronisés par le natif)
+    assert "**Version** : 3.150.0" in (root / "INTEGRATION.md").read_text(encoding="utf-8")
+    assert "?v=3.150.0" in (root / "frontend/public/index.html").read_text(encoding="utf-8")
+    cl = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert cl.startswith("## [3.150.0]"), "entrée posée avant le bump natif"
+
+
+def test_bump_type_b_delegue_avec_set_explicite():
+    root = make_type_b("bump-b")
+    rc, report = release.cmd_bump(root, "5.0.0")  # x.y.z explicite → --set
+    assert rc == 0, [f.detail for f in report["findings"] if not f.ok]
+    assert (root / "VERSION").read_text().strip() == "5.0.0"
+    assert '"version": "5.0.0"' in (root / "frontend/package.json").read_text(encoding="utf-8")
+    assert "APP_VERSION=5.0.0" in (root / ".env.example").read_text(encoding="utf-8")
+    assert "badge/version-5.0.0-blue" in (root / "docs/API.md").read_text(encoding="utf-8")
+
+
+def test_bump_type_c_hubctl_ecrit_puis_resync_natif():
+    root = make_type_c("bump-c")
+    rc, report = release.cmd_bump(root, "minor")
+    assert rc == 0, [f.detail for f in report["findings"] if not f.ok]
+    assert (root / "VERSION").read_text().strip() == "2.51.0"
+    assert '__version__ = "2.51.0"' in \
+        (root / "backend/hub_socle/__version.py").read_text(encoding="utf-8")
+    assert '"version": "2.51.0"' in \
+        (root / "frontend/package.json").read_text(encoding="utf-8")
+
+
+def test_bump_type_g_ecrit_version_et_affichage():
+    root = make_type_g("bump-g")
+    rc, report = release.cmd_bump(root, "patch")
+    assert rc == 0, [f.detail for f in report["findings"] if not f.ok]
+    assert (root / "VERSION").read_text().strip() == "0.107.41"
+    js = (root / "docs/guide-hub/assets/guide.js").read_text(encoding="utf-8")
+    assert 'var PARC_VERSION = "0.107.41";' in js
+    html = (root / "docs/guide-hub/page.html").read_text(encoding="utf-8")
+    assert "data-parc-version>0.107.41<" in html
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    assert "badge/version-0.107.41-blue" in readme  # badge POULIDOR
+    assert "badge/version-3.149.4-blue" in readme, \
+        "les badges sous-modules suivent les pointeurs, pas VERSION méta"
+
+
+def test_bump_type_e_et_f_sources_non_version():
+    e = make_type_e("bump-e")
+    rc, _ = release.cmd_bump(e, "patch")
+    assert rc == 0
+    assert 'version = "0.17.3"' in (e / "pyproject.toml").read_text(encoding="utf-8")
+    f = make_type_f("bump-f")
+    rc, _ = release.cmd_bump(f, "patch")
+    assert rc == 0
+    pkg = json.loads((f / "package.json").read_text(encoding="utf-8"))
+    lock = json.loads((f / "package-lock.json").read_text(encoding="utf-8"))
+    assert pkg["version"] == "0.3.10"
+    assert lock["version"] == "0.3.10" and lock["packages"][""]["version"] == "0.3.10"
+
+
+def test_bump_niveau_invalide_rc_2():
+    root = make_type_d("bump-bad")
+    rc, report = release.cmd_bump(root, "hebdomadaire")
+    assert rc == 2 and not report["files"]
+
+
+def test_bump_preflight_bloque_et_necrit_rien():
+    root = make_type_d("bump-preflight")
+    (root / "VERSION").write_text("9.9.9\n", encoding="utf-8")  # source sale
+    before = _snap(root)
+    rc, report = release.cmd_bump(root, "patch")
+    assert rc == 1 and _snap(root) == before
+    assert any(f.check == "release.preflight" and not f.ok
+               for f in report["findings"])
+
+
+# ── pointer : gitlink méta + bump patch ──────────────────────────────────
+
+
+def _sub_release(root: Path, new_version: str, *, push: bool) -> str:
+    sub = root / "HUB_base"
+    (sub / "VERSION").write_text(f"{new_version}\n", encoding="utf-8")
+    git("commit", "-am", f"release {new_version}", cwd=sub)
+    if push:
+        git("push", "-q", "origin", "HEAD:main", cwd=sub)
+    return git("rev-parse", "HEAD", cwd=sub).stdout.strip()
+
+
+def test_pointer_pose_le_gitlink_puis_bumpe_patch():
+    root = make_type_g("ptr-ok", init_sub=True)
+    new_sha = _sub_release(root, "3.149.5", push=True)
+    rc, report = release.cmd_pointer(root, ["HUB_base"])
+    assert rc == 0, [f.detail for f in report["findings"] if not f.ok]
+    staged = git("ls-files", "-s", "--", "HUB_base", cwd=root).stdout
+    assert new_sha in staged, "gitlink de l'index = nouveau sha"
+    assert (root / "VERSION").read_text().strip() == "0.107.41"
+    assert (root / "CHANGELOG.md").read_text(encoding="utf-8").startswith("## [0.107.41]")
+    assert "HUB_base" in report["git_add"]
+    # C8 doit passer au check : le nouveau sha est sur origin/main
+    checks = _checks(release.run_checks(root))
+    assert checks["release.pointers"].ok
+
+
+def test_pointer_refuse_un_sha_pas_sur_origin_main():
+    """Le cas « pointeur oublié » : rien n'est écrit si le sha n'est pas poussé."""
+    root = make_type_g("ptr-nosha", init_sub=True)
+    before = _snap(root, exclude="HUB_base")
+    _sub_release(root, "3.149.5", push=False)
+    rc, report = release.cmd_pointer(root, ["HUB_base"])
+    assert rc == 1
+    assert _snap(root, exclude="HUB_base") == before, \
+        "aucun gitlink posé, aucun bump"
+    assert any(not f.ok for f in report["findings"])
+
+
+def test_pointer_sous_module_inconnu_necrit_rien():
+    root = make_type_g("ptr-unknown", init_sub=True)
+    before = _snap(root)
+    rc, report = release.cmd_pointer(root, ["inconnu"])
+    assert rc == 1 and _snap(root) == before
+
+
+def test_pointer_liste_virgule_resolution_nom_ou_chemin():
+    root = make_type_g("ptr-comma", init_sub=True)
+    new_sha = _sub_release(root, "3.149.5", push=True)
+    rc, report = release.cmd_pointer(root, ["HUB_base,HUB_base"])
+    assert rc == 0
+    assert new_sha in git("ls-files", "-s", "--", "HUB_base",
+                          cwd=root).stdout
+
+
+def test_pointer_dry_run_necrit_rien():
+    root = make_type_g("ptr-dry", init_sub=True)
+    before = _snap(root, exclude="HUB_base")
+    new_sha = _sub_release(root, "3.149.5", push=True)
+    rc, report = release.cmd_pointer(root, ["HUB_base"], dry_run=True)
+    assert rc == 0 and _snap(root, exclude="HUB_base") == before
+    assert "update-index" in (report["plan"] or ""), \
+        "le plan montre la commande exacte update-index --cacheinfo"
+
+
+def test_pointer_hors_meta_refuse():
+    root = make_type_d("ptr-nonmeta")
+    rc, report = release.cmd_pointer(root, ["x"])
+    assert rc == 1 and any(not f.ok for f in report["findings"])
+
+
+# ── archive (R1–R6) ──────────────────────────────────────────────────────
+
+
+def test_archive_en_dessous_du_seuil_ne_rien_fait():
+    root = make_type_d("arch-small")
+    before = _snap(root)
+    rc, report = release.cmd_archive(root)
+    assert rc == 0 and _snap(root) == before
+    assert report["moved"] == 0
+
+
+def test_archive_deplace_les_vieilles_entrees():
+    root = make_type_d("arch-move")
+    # ordre réel d'un CHANGELOG : décroissant, la tête reste = version source
+    (root / "CHANGELOG.md").write_text(
+        changelog(["0.35.7"] + [f"1.2.{i}" for i in range(2059, 59, -1)]),
+        encoding="utf-8")
+    rc, report = release.cmd_archive(root)
+    assert rc == 0 and report["moved"] > 0
+    kept = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    arch = (root / "CHANGELOG-ARCHIVE.md").read_text(encoding="utf-8")
+    assert (root / "CHANGELOG.md").stat().st_size <= release.ARCHIVE_THRESHOLD * 2
+    assert len(kept) < release.ARCHIVE_TARGET + 4096, \
+        "les entrées gardées tiennent sous ~50 Ko"
+    assert "CHANGELOG-ARCHIVE.md" in kept, "lien vers l'archive en bas (R5)"
+    assert arch.startswith("# "), "l'archive a un titre (R3)"
+    first_arch = release.HEAD_ENTRY_RE.search(arch)
+    assert first_arch, "le bloc déplacé est inséré sous le titre (R3)"
+    assert kept.index("## [") < kept.index("CHANGELOG-ARCHIVE.md"), \
+        "le lien est après les entrées gardées"
+    # la plus vieille entrée gardée est plus récente que la 1re archivée
+    kept_versions = [v for v, _ in release._entries(kept)]
+    arch_versions = [v for v, _ in release._entries(arch)]
+    assert release._vkey(kept_versions[-1]) > release._vkey(arch_versions[0])
+    assert "1.2.60" in arch, "les en-têtes sont recopiés tels quels (R3)"
+    # le check passe après archivage (C2/C3 intacts, archive-due parti)
+    assert release.exit_code(release.run_checks(root)) == 0
+
+
+def test_archive_dry_run_necrit_rien():
+    root = make_type_d("arch-dry")
+    (root / "CHANGELOG.md").write_text(
+        changelog([f"1.2.{i}" for i in range(2059, 59, -1)]), encoding="utf-8")
+    before = _snap(root)
+    rc, report = release.cmd_archive(root, dry_run=True)
+    assert rc == 0 and _snap(root) == before and report["moved"] > 0
+
+
+def test_archive_existant_recoit_le_bloc_sous_son_titre():
+    root = make_type_d("arch-append")
+    (root / "CHANGELOG.md").write_text(
+        changelog([f"1.2.{i}" for i in range(2059, 59, -1)]), encoding="utf-8")
+    release.cmd_archive(root)
+    # re-gonfle et re-archive : le bloc va SOUS le titre, au-dessus de l'existant
+    (root / "CHANGELOG.md").write_text(
+        changelog([f"2.4.{i}" for i in range(2059, 9, -1)]), encoding="utf-8")
+    rc, report = release.cmd_archive(root)
+    assert rc == 0
+    arch = (root / "CHANGELOG-ARCHIVE.md").read_text(encoding="utf-8")
+    first = release.HEAD_ENTRY_RE.search(arch)
+    assert first.group(1).startswith("2.4."), \
+        "le nouveau bloc est inséré juste sous le titre (R3)"
+
+
+# ── branchement CLI (parseur + dispatch) ─────────────────────────────────
+
+
+def test_parser_release_sous_commandes():
+    p = build_parser()
+    a = p.parse_args(["release", "check", "--root", "/x", "--staged",
+                      "--json", "--strict"])
+    assert a.command == "release" and a.release_command == "check"
+    assert str(a.root) == "/x" and a.staged and a.as_json and a.strict
+    b = p.parse_args(["release", "bump", "minor", "--titre", "T", "--dry-run"])
+    assert b.release_command == "bump" and b.level == "minor"
+    assert b.titre == "T" and b.dry_run
+    c = p.parse_args(["release", "pointer", "HUB_base,HUBsocle", "--dry-run"])
+    assert c.release_command == "pointer" and c.submodules == ["HUB_base,HUBsocle"]
+    d = p.parse_args(["release", "pointer", "A", "B"])
+    assert d.submodules == ["A", "B"]
+    e = p.parse_args(["release", "archive"])
+    assert e.release_command == "archive" and e.dry_run is False
+
+
+def test_release_sans_sous_commande_rc_2(capsys, monkeypatch):
+    monkeypatch.setattr(m, "_interactive", lambda: False)
+    assert m.main(["release"]) == 2
+    out = capsys.readouterr().out
+    assert "check" in out and "bump" in out
+
+
+def test_dispatch_release_appelle_run_cli(monkeypatch):
+    from hubctl_cli import release as rel
+    spy = mock.Mock(return_value=0)
+    monkeypatch.setattr(rel, "run_cli", spy)
+    assert m.main(["release", "check"]) == 0
+    spy.assert_called_once()
+    assert spy.call_args[0][0].release_command == "check"
+
+
+def test_run_cli_bump_niveau_invalide_est_un_usage(capsys):
+    import argparse
+    args = argparse.Namespace(release_command="bump", level="hebdo",
+                              root=None, titre=None, dry_run=False)
+    assert release.run_cli(args) == 2
