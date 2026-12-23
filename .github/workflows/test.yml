@@ -23,3 +23,31 @@ jobs:
       - run: pip install -r hubctl_cli/requirements.txt
       - run: pip install -e "hubctl_cli[dev]"
       - run: python -m pytest hubctl_cli/tests hubctl_cli/debug_agent/tests -q
+
+  # Cohérence VERSION / CHANGELOG / badge (conception T3, task-12 §3.2). Le
+  # dépôt contrôle SE LUI-MÊME avec le module livré (type D : pyproject et
+  # badge README dérivés compris) ; C2/C3 sont doublés en inline bloquant pour
+  # rester lisibles en tête de job. C4 (ordre du CHANGELOG — doublons
+  # historiques 0.18.1, réordonnage prévu) reste informationnel dans le mode
+  # par défaut du module.
+  version-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --no-cache-dir -e hubctl_cli
+      - name: Tête du CHANGELOG = VERSION (C2)
+        run: |
+          V="$(cat VERSION)"
+          H="$(grep -o '^## \[[0-9.]*\]' CHANGELOG.md | head -n1 | tr -d '#[] ')"
+          [ "$H" = "$V" ] || { echo "tête du CHANGELOG=$H, VERSION=$V"; exit 1; }
+      - name: Entrée de tête rédigée (C3)
+        run: |
+          if awk '/^## \[/{c++; next} c==1' CHANGELOG.md | grep -q 'À compléter\|créée automatiquement par'; then
+            echo "l'entrée de tête du CHANGELOG est un placeholder"; exit 1
+          fi
+      - name: Contrôle complet du dépôt (hubctl release check)
+        run: python3 -m hubctl_cli release check
