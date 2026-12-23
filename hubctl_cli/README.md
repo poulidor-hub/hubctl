@@ -286,9 +286,7 @@ toute suppression d'app.
 
 Le démarrage affiche une **barre de chargement réelle** (connexion Docker,
 services du hub, inventaire des apps, disque, version du hub) ; `--no-anim` la
-rend instantanée. Les anciens modules d'intro animée
-(`animations/hub_ascii.py`, `animations/fly_to_flock.py`) sont toujours présents
-dans le dépôt mais ne sont plus joués au démarrage.
+rend instantanée.
 
 ## Garde-fous
 
