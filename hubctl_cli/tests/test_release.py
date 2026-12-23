@@ -109,11 +109,16 @@ def make_type_g(name: str = "g", meta_version: str = "0.107.40",
                 sub_version: str = "3.149.4", init_sub: bool = False) -> Path:
     """Type G (méta) : .gitmodules + VERSION + badges + guide.js + pages.
 
-    Sous-module ``HUB_base`` : dépôt local avec son propre origin (C8).
-    ``init_sub`` : clone le sous-module dans le méta (comme un deploy)."""
-    base = _fresh_dir_g(name)
-    sub_base, sub_origin, sub_work = _origin_repo(
-        name + "-sub", {"VERSION": f"{sub_version}\n"})
+    Sous-module ``HUB_base`` : dépôt local type E avec son propre origin
+    (C8). ``init_sub`` : clone le sous-module dans le méta (comme un deploy)."""
+    base = _fresh_base(name)
+    sub_files = {
+        "VERSION": f"{sub_version}\n",
+        "pyproject.toml": f'[project]\nname = "sub"\nversion = "{sub_version}"\n',
+        "README.md": readme_badge(sub_version),
+        "CHANGELOG.md": changelog([sub_version, "3.149.3"]),
+    }
+    sub_base, sub_origin, sub_work = _origin_repo(name + "-sub", sub_files)
     sub_sha = git("rev-parse", "HEAD", cwd=sub_work).stdout.strip()
     meta = base / "work"
     meta.mkdir()
@@ -138,9 +143,10 @@ def make_type_g(name: str = "g", meta_version: str = "0.107.40",
     }
     _write_files(meta, files)
     git("init", cwd=meta)
-    # gitlink posé comme le fera `release pointer` (update-index --cacheinfo)
-    git("update-index", "--add", "--cacheinfo", f"160000,{sub_sha},HUB_base", cwd=meta)
     git("add", "-A", cwd=meta)
+    # gitlink posé comme le fera `release pointer` (update-index --cacheinfo)
+    # — APRÈS le add -A (celui-ci écraserait un gitlink sans worktree)
+    git("update-index", "--add", "--cacheinfo", f"160000,{sub_sha},HUB_base", cwd=meta)
     git("commit", "-m", "init méta", cwd=meta)
     origin = base / "origin.git"
     git("clone", "--bare", str(meta), str(origin), cwd=base)
@@ -149,10 +155,6 @@ def make_type_g(name: str = "g", meta_version: str = "0.107.40",
     if init_sub:
         git("clone", str(sub_origin), "HUB_base", cwd=meta)
     return meta
-
-
-def _fresh_dir_g(name: str) -> Path:
-    return _fresh_base(name)
 
 
 def make_type_a(name: str = "a", version: str = "3.149.4") -> Path:
@@ -570,3 +572,237 @@ def test_check_ne_modifie_rien():
     after = {p.name: p.read_bytes() for p in sorted(root.rglob("*"))
              if p.is_file() and ".git" not in p.parts}
     assert before == after
+
+
+# ── vague 2 : C7, C8, C11, archive-due, --all, --json, codes de sortie ───
+
+
+def _write_c7_stub(root: Path, rc: int) -> None:
+    """Stube `scripts/sync-parc-version.sh --check` (sortie contrôlée)."""
+    d = root / "scripts"
+    d.mkdir(exist_ok=True)
+    (d / "sync-parc-version.sh").write_text(
+        f'#!/bin/bash\n[ "$1" = "--check" ] && exit {rc}\necho stub\n',
+        encoding="utf-8")
+
+
+# ── C7 : affichage du méta (script natif) ────────────────────────────────
+
+
+def test_c7_meta_sans_script_est_informationnel():
+    """Le script natif absent → constat info (fixture = hors méta réel)."""
+    root = make_type_g("c7-absent")
+    f = _checks(release.run_checks(root))["release.display"]
+    assert f.ok and f.info
+
+
+def test_c7_script_en_place_et_phase_est_ok():
+    root = make_type_g("c7-ok")
+    _write_c7_stub(root, 0)
+    f = _checks(release.run_checks(root))["release.display"]
+    assert f.ok and not f.info
+
+
+def test_c7_drift_d_affichage_est_un_probleme():
+    root = make_type_g("c7-drift")
+    _write_c7_stub(root, 1)
+    f = _checks(release.run_checks(root))["release.display"]
+    assert not f.ok and "sync-parc-version.sh" in (f.remedy or "")
+
+
+def test_c7_hors_meta_pas_de_controle():
+    root = make_type_d("c7-nonmeta")
+    assert "release.display" not in _checks(release.run_checks(root))
+
+
+# ── C8 : pointeurs de sous-modules ───────────────────────────────────────
+
+
+def test_c8_gitlink_contenu_dans_origin_main_ok():
+    root = make_type_g("c8-ok", init_sub=True)
+    f = _checks(release.run_checks(root))["release.pointers"]
+    assert f.ok, f.detail
+
+
+def test_c8_gitlink_hors_origin_main_est_un_probleme():
+    """Le cas que C8 doit relever : un pointeur oublié (commit non poussé)."""
+    root = make_type_g("c8-forgotten", init_sub=True)
+    sub = root / "HUB_base"
+    (sub / "VERSION").write_text("3.149.5\n", encoding="utf-8")
+    git("commit", "-am", "release 3.149.5 passee au pointeur, pas poussee",
+        cwd=sub)
+    new_sha = git("rev-parse", "HEAD", cwd=sub).stdout.strip()
+    # pointer avant-coureur : le gitlink de l'index passe au sha non poussé
+    git("update-index", "--cacheinfo", f"160000,{new_sha},HUB_base", cwd=root)
+    f = _checks(release.run_checks(root))["release.pointers"]
+    assert not f.ok and "origin/main" in f.detail
+
+
+def test_c8_sous_module_non_init_est_un_probleme():
+    root = make_type_g("c8-noinit")
+    f = _checks(release.run_checks(root))["release.pointers"]
+    assert not f.ok and "submodule update --init" in (f.remedy or "")
+
+
+def test_c8_origin_main_inconnu_est_informationnel():
+    root = make_type_g("c8-noorigin", init_sub=True)
+    git("remote", "remove", "origin", cwd=root / "HUB_base")
+    f = _checks(release.run_checks(root))["release.pointers"]
+    assert f.ok and f.info, "pas d'origin/main : impossible de vérifier, pas un échec"
+
+
+def test_c8_lit_l_index_pas_seulement_head():
+    """C8 juge le gitlink de l'INDEX (celui que `release pointer` vient de
+    poser) : pointer puis check doit être vert quand le sha est poussé."""
+    root = make_type_g("c8-index", init_sub=True)
+    sub = root / "HUB_base"
+    (sub / "VERSION").write_text("3.149.5\n", encoding="utf-8")
+    git("commit", "-am", "3.149.5", cwd=sub)
+    git("push", "-q", "origin", "HEAD:main", cwd=sub)
+    new_sha = git("rev-parse", "HEAD", cwd=sub).stdout.strip()
+    git("update-index", "--cacheinfo", f"160000,{new_sha},HUB_base", cwd=root)
+    assert _checks(release.run_checks(root))["release.pointers"].ok
+
+
+def test_c8_hors_meta_pas_de_controle():
+    root = make_type_d("c8-nonmeta")
+    assert "release.pointers" not in _checks(release.run_checks(root))
+
+
+# ── archive-due (R1) ─────────────────────────────────────────────────────
+
+
+def test_archive_due_informationnel_au_dela_de_100ko():
+    root = make_type_d("arch-due")
+    big = changelog([f"1.2.{i}" for i in range(60, 2060)])  # > 100 Ko
+    (root / "CHANGELOG.md").write_text(big, encoding="utf-8")
+    size = (root / "CHANGELOG.md").stat().st_size
+    assert size > release.ARCHIVE_THRESHOLD
+    f = _checks(release.run_checks(root))["release.archive-due"]
+    assert f.ok and f.info
+
+
+def test_pas_de_archive_due_en_dessous():
+    root = make_type_d("arch-undone")
+    assert "release.archive-due" not in _checks(release.run_checks(root))
+
+
+# ── C11 : périmètre du commit (--staged) ─────────────────────────────────
+
+
+def _stage(root: Path, *paths: str) -> None:
+    for p in paths:
+        git("add", p, cwd=root)
+
+
+def test_c11_sans_staged_pas_de_controle():
+    root = make_type_d("c11-off")
+    assert "release.commit-scope" not in _checks(release.run_checks(root))
+
+
+def test_c11_staged_dans_le_perimetre_ok():
+    root = make_type_d("c11-ok")
+    _stage(root, "VERSION", "CHANGELOG.md", "hubctl_cli/pyproject.toml",
+           "README.md")
+    f = _checks(release.run_checks(root, staged=True))["release.commit-scope"]
+    assert f.ok, f.detail
+
+
+def test_c11_fichier_hors_perimetre_refuse():
+    root = make_type_d("c11-ko")
+    (root / "docs").mkdir(exist_ok=True)
+    (root / "docs" / "notes.md").write_text("à part\n", encoding="utf-8")
+    _stage(root, "VERSION", "CHANGELOG.md", "docs/notes.md")
+    f = _checks(release.run_checks(root, staged=True))["release.commit-scope"]
+    assert not f.ok and "docs/notes.md" in f.detail and f.remedy
+
+
+def test_c11_archive_ne_va_pas_dans_le_commit_de_release():
+    """R4 : l'archivage se commit à part, jamais avec la release."""
+    root = make_type_d("c11-archive")
+    (root / release.ARCHIVE_NAME).write_text("# archive\n", encoding="utf-8")
+    _stage(root, "VERSION", "CHANGELOG.md", release.ARCHIVE_NAME)
+    f = _checks(release.run_checks(root, staged=True))["release.commit-scope"]
+    assert not f.ok and "R4" in (f.remedy or "") + f.detail
+
+
+def test_c11_meta_gitlink_et_fichiers_affiches_du_perimetre():
+    """Post `release pointer` + `bump` : gitlink, VERSION, CHANGELOG, badge
+    et fichiers affichés sont exactement le périmètre attendu (C11)."""
+    root = make_type_g("c11-meta", init_sub=True)
+    sub = root / "HUB_base"
+    (sub / "VERSION").write_text("3.149.5\n", encoding="utf-8")
+    git("commit", "-am", "3.149.5", cwd=sub)
+    git("push", "-q", "origin", "HEAD:main", cwd=sub)
+    new_sha = git("rev-parse", "HEAD", cwd=sub).stdout.strip()
+    # simule l'état post-bump : tous les fichiers de release modifiés + staged
+    (root / "VERSION").write_text("0.107.41\n", encoding="utf-8")
+    cl = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    head = cl.index("## [")
+    (root / "CHANGELOG.md").write_text(
+        cl[:head] + "## [0.107.41] - date\n\nentrée\n\n" + cl[head:],
+        encoding="utf-8")
+    (root / "README.md").write_text(
+        (root / "README.md").read_text(encoding="utf-8")
+        .replace("badge/version-0.107.40-blue", "badge/version-0.107.41-blue"),
+        encoding="utf-8")
+    _stage(root, "VERSION", "CHANGELOG.md", "README.md",
+           "docs/guide-hub/assets/guide.js", "docs/guide-hub/page.html")
+    git("update-index", "--cacheinfo", f"160000,{new_sha},HUB_base", cwd=root)
+    f = _checks(release.run_checks(root, staged=True))["release.commit-scope"]
+    assert f.ok, f.detail
+
+
+# ── --all, --json, codes de sortie ───────────────────────────────────────
+
+
+def test_iter_parc_roots_meta_puis_sous_modules():
+    root = make_type_g("all-roots", init_sub=True)
+    roots = release.iter_parc_roots(root)
+    assert roots[0] == root
+    assert roots[1] == root / "HUB_base"
+    assert len(roots) == 2
+
+
+def test_exit_code_0_sain_1_probleme():
+    ok_root = make_type_d("rc-ok")
+    assert release.exit_code(release.run_checks(ok_root)) == 0
+    ko_root = make_type_d("rc-ko")
+    (ko_root / "VERSION").write_text("0.35.8\n", encoding="utf-8")
+    assert release.exit_code(release.run_checks(ko_root)) == 1
+
+
+def test_check_json_sortie_machine(capsys):
+    import argparse
+    root = make_type_d("json-out")
+    args = argparse.Namespace(release_command="check", root=root,
+                              release_all=False, staged=False, as_json=True,
+                              strict=False)
+    assert release.run_cli(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["kind"] == "D"
+    checks = {f["check"] for f in payload["findings"]}
+    assert "release.source" in checks and "release.badge" in checks
+
+
+def test_check_json_probleme_sort_rc_1(capsys):
+    import argparse
+    root = make_type_d("json-ko")
+    (root / "VERSION").write_text("0.35.8\n", encoding="utf-8")
+    args = argparse.Namespace(release_command="check", root=root,
+                              release_all=False, staged=False, as_json=True,
+                              strict=False)
+    assert release.run_cli(args) == 1
+
+
+def test_check_all_en_json_couvre_meta_et_sous_module(capsys):
+    import argparse
+    root = make_type_g("json-all", init_sub=True)
+    args = argparse.Namespace(release_command="check", root=root,
+                              release_all=True, staged=False, as_json=True,
+                              strict=False)
+    assert release.run_cli(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert isinstance(payload, list) and len(payload) == 2
+    kinds = {r["kind"] for r in payload}
+    assert kinds == {"G", "E"}

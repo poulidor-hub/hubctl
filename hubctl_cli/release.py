@@ -37,6 +37,7 @@ tags, lire ``.env``/secrets/certificats.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -134,7 +135,15 @@ class Layout:
 
 
 def _run(*args: str, cwd: Path) -> subprocess.CompletedProcess:
-    return subprocess.run(list(args), cwd=str(cwd), capture_output=True, text=True)
+    try:
+        return subprocess.run(list(args), cwd=str(cwd), capture_output=True,
+                              text=True)
+    except FileNotFoundError:
+        # cwd absent (sous-module non initialisé, etc.) : échec explicite,
+        # jamais une exception traverse le contrôle.
+        r = subprocess.CompletedProcess(args, returncode=128)
+        r.stdout, r.stderr = "", f"chemin inexistant : {cwd}"
+        return r
 
 
 def _git_out(*args: str, cwd: Path) -> str | None:
@@ -560,5 +569,261 @@ def run_checks(root: Path, *, staged: bool = False, strict: bool = False
     findings.append(check_changelog_order(root, strict=strict))         # C4
     findings.append(check_derivatives(root, layout, version))           # C5
     findings.append(check_badge(root, layout, version))                 # C6
-    # C7, C8 (type G), archive-due (R1), C11 (--staged) : vague 2
-    return findings
+    if layout.kind == "G":
+        findings.append(check_display(root, version))                   # C7
+        findings.append(check_pointers(root))                           # C8
+    findings.append(_archive_due_finding(root))                        # R1
+    if staged:
+        findings.append(check_commit_scope(root, layout))               # C11
+    return [f for f in findings if f is not None]
+
+
+# ── C7 : affichage du méta (contrôle natif appelé, pas dupliqué) ──────────
+
+
+def check_display(root: Path, version: str) -> Finding:  # C7, type G seul
+    script = root / "scripts" / "sync-parc-version.sh"
+    if not script.is_file():
+        return _info("release.display",
+                     "scripts/sync-parc-version.sh absent — affichage non "
+                     "contrôlé (hors méta réel)")
+    r = _run("bash", str(script), "--check", cwd=root)
+    if r.returncode == 0:
+        return Finding(check="release.display", ok=True,
+                       detail="version affichée en phase "
+                              "(sync-parc-version.sh --check)")
+    reason = (r.stderr.strip().splitlines() or ["?"])[-1]
+    return Finding(
+        check="release.display", ok=False,
+        detail=f"affichage en retard : {reason}",
+        remedy=f"bash scripts/sync-parc-version.sh {version}")
+
+
+# ── C8 : pointeurs de sous-modules (type G seul) ──────────────────────────
+
+
+def submodule_paths(root: Path) -> list[str]:
+    """Chemins déclarés dans ``.gitmodules`` (git config, zéro parsing main)."""
+    r = _run("git", "config", "--file", ".gitmodules", "--get-regexp",
+             r"^submodule\..*\.path$", cwd=Path(root))
+    if r.returncode != 0:
+        return []
+    out = []
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            out.append(parts[1].strip())
+    return out
+
+
+def iter_parc_roots(root: Path) -> list[Path]:
+    """Le méta puis ses sous-modules (``release check --all``)."""
+    root = Path(root)
+    return [root] + [root / p for p in submodule_paths(root)]
+
+
+def _recorded_gitlink(root: Path, path: str) -> str | None:
+    """Sha gitlink ENREGISTRÉ : l'index d'abord (celui que `release pointer`
+    vient de poser), HEAD ensuite."""
+    r = _run("git", "ls-files", "-s", "--", path, cwd=root)
+    if r.returncode == 0 and r.stdout.strip():
+        return r.stdout.split()[1]
+    r = _run("git", "ls-tree", "HEAD", "--", path, cwd=root)
+    if r.returncode == 0 and r.stdout.strip():
+        return r.stdout.split()[2]
+    return None
+
+
+def display_files(root: Path) -> list[Path]:
+    """Fichiers « version affichée » du méta (type G, conception §4) :
+    guide.js et les pages HTML portant ``data-parc-version``."""
+    root = Path(root)
+    out: list[Path] = []
+    guide = root / "docs" / "guide-hub" / "assets" / "guide.js"
+    if guide.is_file():
+        out.append(guide)
+    hub_docs = root / "docs" / "guide-hub"
+    if hub_docs.is_dir():
+        for p in sorted(hub_docs.rglob("*.html")):
+            try:
+                if "data-parc-version" in p.read_text(encoding="utf-8"):
+                    out.append(p)
+            except OSError:
+                continue
+    return out
+
+
+def check_pointers(root: Path) -> Finding:  # C8, type G seul
+    problems: list[str] = []
+    unverifiable: list[str] = []
+    ok_count = 0
+    for path in submodule_paths(root):
+        sha = _recorded_gitlink(root, path)
+        if sha is None:
+            problems.append(f"{path} : pas de gitlink enregistré")
+            continue
+        sub = root / path
+        if not sub.is_dir():
+            problems.append(f"{path} : sous-module non initialisé")
+            continue
+        tip = _git_out("git", "rev-parse", "origin/main", cwd=sub)
+        if tip is None:
+            unverifiable.append(path)
+            continue
+        r = _run("git", "merge-base", "--is-ancestor", sha, tip, cwd=sub)
+        if r.returncode == 0:
+            ok_count += 1
+        else:
+            problems.append(
+                f"{path} : gitlink {sha[:7]} absent de origin/main "
+                f"(pointeur oublié ?)")
+    if problems:
+        return Finding(
+            check="release.pointers", ok=False,
+            detail=" ; ".join(problems),
+            remedy="poussez le sous-module, ou ramenez le gitlink : "
+                   "git -C <méta> submodule update --init <path>")
+    if unverifiable:
+        return _info("release.pointers",
+                     "origin/main inconnu (aucun fetch), pointeur(s) non "
+                     "vérifiable(s) : " + ", ".join(unverifiable))
+    return Finding(check="release.pointers", ok=True,
+                   detail=f"{ok_count} pointeur(s) contenu(s) dans origin/main"
+                   if ok_count else "pas de sous-module")
+
+
+# ── R1 : constat d'archivage ──────────────────────────────────────────────
+
+
+def _archive_due_finding(root: Path) -> Finding | None:
+    path = root / "CHANGELOG.md"
+    if not path.is_file():
+        return None
+    size = path.stat().st_size
+    if size <= ARCHIVE_THRESHOLD:
+        return None
+    return _info("release.archive-due",
+                 f"CHANGELOG.md à {size // 1024} Ko (> 100 Ko) — archivage "
+                 f"recommandé : hubctl release archive")
+
+
+# ── C11 : périmètre du commit de release (--staged) ───────────────────────
+
+
+def _staged_files(root: Path) -> list[str]:
+    r = _run("git", "diff", "--cached", "--name-only", cwd=Path(root))
+    if r.returncode != 0:
+        return []
+    return [line for line in r.stdout.splitlines() if line.strip()]
+
+
+def check_commit_scope(root: Path, layout: Layout) -> Finding:  # C11
+    """Commit de release = { source, CHANGELOG, dérivés, badge, gitlink(s) }.
+
+    ``CHANGELOG-ARCHIVE.md`` n'en fait JAMAIS partie (R4 : commit d'archivage
+    à part)."""
+    allowed = {layout.source, "CHANGELOG.md"}
+    allowed.update(spec.path for spec in DERIVATIVES[layout.kind])
+    if layout.kind == "G":
+        # badge méta + fichiers « version affichée » (conception §4 : les
+        # dérivés du G sont README.md, guide.js et les pages data-parc-version)
+        allowed.add("README.md")
+        allowed.update(str(p.relative_to(root)) for p in display_files(root))
+        allowed.update(submodule_paths(root))
+    staged = _staged_files(root)
+    if not staged:
+        return _info("release.commit-scope",
+                     "index vide — C11 juge les fichiers staged d'un commit "
+                     "de release en préparation")
+    extra = [p for p in staged if p not in allowed]
+    archive_staged = [p for p in extra if p == ARCHIVE_NAME]
+    plain_extra = [p for p in extra if p != ARCHIVE_NAME]
+    if not extra:
+        return Finding(check="release.commit-scope", ok=True,
+                       detail=f"{len(staged)} fichier(s) staged, périmètre "
+                              "release respecté")
+    remedy_bits = []
+    if plain_extra:
+        remedy_bits.append(f"sortez du commit de release : {', '.join(plain_extra)}")
+    if archive_staged:
+        remedy_bits.append(f"{ARCHIVE_NAME} part dans un commit d'archivage "
+                           "sépar (R4)")
+    return Finding(
+        check="release.commit-scope", ok=False,
+        detail="fichier(s) hors périmètre release : " + ", ".join(extra),
+        remedy=" ; ".join(remedy_bits))
+
+
+# ── codes de sortie et rendu ──────────────────────────────────────────────
+
+
+def exit_code(findings: list[Finding]) -> int:
+    """0 sain (les constats info ne comptent pas), 1 problème."""
+    return 1 if any(not f.ok for f in findings) else 0
+
+
+def _payload(root: Path, *, staged: bool, strict: bool) -> dict:
+    layout = detect_layout(root)
+    findings = run_checks(root, staged=staged, strict=strict)
+    return {
+        "root": str(root),
+        "kind": layout.kind if layout else None,
+        "findings": [dataclasses.asdict(f) for f in findings],
+        "exit_code": exit_code(findings),
+    }
+
+
+def _render(con, root: Path, findings: list[Finding]) -> None:
+    layout = detect_layout(root)
+    if layout:
+        con.print(f"[bold]release check — {root} "
+                  f"(type {layout.kind} : {layout.label})[/bold]")
+    else:
+        con.print(f"[bold]release check — {root}[/bold]")
+    problems = 0
+    for f in findings:
+        if f.info:
+            mark = "[cyan]ℹ[/cyan]"
+        else:
+            mark = "[green]✓[/green]" if f.ok else "[red]✗[/red]"
+            problems += 0 if f.ok else 1
+        line = f"{mark} {f.check} — {f.detail}"
+        if not f.ok and f.remedy:
+            line += f"\n    [yellow]remède : {f.remedy}[/yellow]"
+        con.print(line)
+    if problems:
+        con.print(f"[red]✗ {problems} contrôle(s) en échec[/red]")
+    else:
+        con.print("[green]✓ release check : OK[/green]")
+
+
+def run_cli(args, console=None) -> int:
+    """Point d'entrée ``hubctl release`` (dispatch de ``__main__``)."""
+    from rich.console import Console as RichConsole
+
+    con = console or RichConsole()
+    cmd = getattr(args, "release_command", None)
+    root = Path(getattr(args, "root", None) or Path.cwd())
+    staged = bool(getattr(args, "staged", False))
+    strict = bool(getattr(args, "strict", False))
+
+    if cmd == "check":
+        if getattr(args, "release_all", False):
+            payloads = [_payload(r, staged=staged, strict=strict)
+                        for r in iter_parc_roots(root)]
+            rc = max((p["exit_code"] for p in payloads), default=0)
+        else:
+            payloads = _payload(root, staged=staged, strict=strict)
+            rc = payloads["exit_code"]
+        if getattr(args, "as_json", False):
+            print(json.dumps(payloads, ensure_ascii=False, indent=2))
+        else:
+            sections = payloads if isinstance(payloads, list) else [payloads]
+            for i, p in enumerate(sections):
+                if i:
+                    con.print()
+                _render(con, Path(p["root"]),
+                        [Finding(**f) for f in p["findings"]])
+        return rc
+
+    raise NotImplementedError(f"release {cmd} : vague suivante (bump, pointer, archive)")
