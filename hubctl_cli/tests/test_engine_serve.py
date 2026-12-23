@@ -286,6 +286,34 @@ def test_route_rejects_unknown_mode(server, port, mode):
     assert jrn.list_jobs(server.journal_root) == []  # rien d'écrit
 
 
+def test_serve_job_passthrough_rebuild(server, port):
+    """``rebuild`` (bool) du body de POST /jobs est conservé tel quel dans la
+    demande du job journalisé (passthrough complet démon → job.json →
+    moteur) ; absent, il n'est pas inventé ; d'un autre type → 400 avant
+    toute écriture."""
+    body = {"kind": "app", "subject": "monapp", "mode": "update",
+            "identity": _APP_IDENTITY, "rebuild": True}
+    code, payload = _request(port, "POST", "/jobs", body=body)
+    assert code == 202, payload
+    job = payload["job"]
+    assert job["request"]["rebuild"] is True
+    # relu du disque (source de vérité) : le job.json porte le drapeau
+    assert jrn.read_job(server.journal_root, job["id"])["request"]["rebuild"] is True
+    # sans le champ : rien d'inventé — les updates classiques sont inchangées
+    code2, payload2 = _request(port, "POST", "/jobs",
+                               body={"kind": "app", "subject": "monapp",
+                                     "identity": _APP_IDENTITY})
+    assert code2 == 202, payload2
+    assert "rebuild" not in payload2["job"]["request"]
+    # un non-bool est une demande mal formée : 400, rien d'écrit en plus
+    n_jobs = len(jrn.list_jobs(server.journal_root))
+    code3, payload3 = _request(port, "POST", "/jobs",
+                               body={"kind": "app", "subject": "monapp",
+                                     "rebuild": "oui"})
+    assert code3 == 400 and "rebuild" in payload3["erreur"]
+    assert len(jrn.list_jobs(server.journal_root)) == n_jobs
+
+
 @pytest.mark.parametrize("champ", [
     {"identity": "monapp"}, {"identity": ["monapp"]}, {"identity": None},
     {"values": "x"}, {"values": {"API_PORT": 9101}}, {"values": {"NOTE": None}},

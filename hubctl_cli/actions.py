@@ -3213,8 +3213,14 @@ def render_app_plan(plan: dict) -> str:
     if socle:
         pin = str(socle.get("pin") or "?")
         resolved = socle.get("resolved")
-        lines.append(f"  socle : pin {pin}, "
-                     + (f"résolu : {resolved}" if resolved else "non résolu"))
+        line = (f"  socle : pin {pin}, "
+                + (f"résolu : {resolved}" if resolved else "non résolu"))
+        if socle.get("rebuild_realigned"):
+            # rebuild réaligné : les images du pin d'origine étaient absentes,
+            # le socle courant a été matérialisé et le .env ré-épinglé
+            orig_pin = str(socle.get("orig_pin") or "?")
+            line += f" — réaligné par rebuild (images de {orig_pin} absentes)"
+        lines.append(line)
     env = _section(plan, "env")
     lines += [f"  .env ajouté : {key}" for key in env.get("added") or []]
     lines += [f"  .env retiré : {key}" for key in env.get("removed") or []]
@@ -3291,6 +3297,38 @@ def action_update_app_via_engine(console, slug: str, *, dry_run: bool = False,
         con, client, kind="app", subject=slug,
         request=app_update_request(identity), dry_run=dry_run, yes=yes,
         isatty=isatty, render_plan=render_app_plan)
+
+
+def action_rebuild_app_via_engine(console, slug: str, *, dry_run: bool = False,
+                                  yes: bool = False, client=None,
+                                  isatty=None) -> int:
+    """``hubctl app rebuild <slug>`` — reconstruction d'une app PAR le
+    moteur : un job de mise à jour avec ``rebuild: true``, qui saute le
+    court-circuit « déjà à jour » (reconstruit les conteneurs sur le code en
+    place — le remède au « rebuild requis » de la vue Mises à jour) et
+    replonge sur le socle courant si les images du pin sont absentes.
+
+    Même chemin que :func:`action_update_app_via_engine` : identité résolue
+    en lecture seule (une :class:`ident.IdentityError` → message + remède,
+    retour 1, rien de soumis), atelier actif refusé avant soumission, puis
+    ``submit_and_follow`` — plan, confirmation, suivi, codes 0/1/2/3/4."""
+    con = console or _console
+    try:
+        identity = resolve_app_update_identity(slug)
+    except ident.IdentityError as error:
+        _show_identity_error(con, error, slug)
+        return 1
+    if (identity.path / ident.WORKSHOP_MARKER).exists():
+        con.print(f"[red]✗ « {escape(slug)} » a un atelier actif "
+                  f"({ident.WORKSHOP_MARKER} dans APPS/{escape(identity.folder)}) "
+                  "— le rebuild est refusé avant toute soumission.[/red]")
+        con.print(f"    [yellow]remède : {WORKSHOP_REMEDY}[/yellow]")
+        return 1
+    request = app_update_request(identity)
+    request["rebuild"] = True
+    return submit_and_follow(
+        con, client, kind="app", subject=slug, request=request,
+        dry_run=dry_run, yes=yes, isatty=isatty, render_plan=render_app_plan)
 
 
 # ── apps-scan : rapport d'adoption du parc (spec §16) ────────────────────────

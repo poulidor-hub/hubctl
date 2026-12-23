@@ -607,6 +607,129 @@ def test_app_prepare_already_up_to_date(tmp_path):
     assert not tx.work_dir.exists()                                      # aucun espace de travail
 
 
+def test_rebuild_bypasses_already_up_to_date(tmp_path):
+    """``rebuild: true`` dans la demande et dépôt déjà à la cible : le
+    court-circuit « déjà à jour » est SAUTÉ — la préparation déroule
+    (plan figé, ``awaiting_approval``) et reconstruira les conteneurs sur le
+    code en place (c'est le remède au « rebuild requis » de la vue Mises à
+    jour)."""
+    fx = helpers.make_app_parc(tmp_path)                                  # pas de release : cible == vivant
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
+    tx = _app_tx(fx, runner, extra_request={"rebuild": True})
+    plan = txmod.prepare_app(tx)
+    assert plan["already_up_to_date"] is False
+    assert tx.job["state"] == "awaiting_approval"
+    assert plan["target_sha"] == helpers.app_head(fx)                    # le même code
+    assert (plan["from_version"], plan["to_version"]) == ("4.10.0", "4.10.0")
+    build = [c for c, _ in runner.calls
+             if c[:2] == ["docker", "compose"] and "build" in c]
+    assert build                                                         # le rebuild a lieu
+    assert tx.work_dir.exists()                                          # un espace de travail
+
+
+def test_no_flag_keeps_already_up_to_date(tmp_path):
+    """Régression : sans le drapeau, le même montage reste court-circuité —
+    ``succeeded``/``already_up_to_date``, aucune commande docker."""
+    fx = helpers.make_app_parc(tmp_path)                                  # pas de release
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
+    tx = _app_tx(fx, runner)                                              # pas de rebuild
+    plan = txmod.prepare_app(tx)
+    assert plan["already_up_to_date"] is True
+    assert tx.job["state"] == "succeeded"
+    assert tx.job["verdict"]["reason"] == "already_up_to_date"
+    assert not [c for c, _ in runner.calls if c[0] == "docker"]
+    assert not tx.work_dir.exists()
+
+
+def test_rebuild_with_git_lag_is_normal_update(tmp_path):
+    """``rebuild: true`` mais la cible a de l'avance sur le vivant : l'update
+    normale se déroule (le court-circuit n'aurait pas pris de toute façon) —
+    le work space est à la cible, pas de comportement rebuild particulier."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
+    tx = _app_tx(fx, runner, extra_request={"rebuild": True})
+    plan = txmod.prepare_app(tx)
+    assert plan["already_up_to_date"] is False
+    assert tx.job["state"] == "awaiting_approval"
+    assert (plan["from_version"], plan["to_version"]) == ("4.10.0", "4.11.0")
+    work_app = tx.work_dir / "APPS" / fx.app_dir.name
+    assert (work_app / "VERSION").read_text() == "4.11.0\n"              # workspace à la cible
+
+
+# ── Rebuild : règle socle (repli sur le socle courant) ───────────────────────
+
+
+def test_rebuild_socle_fallback_to_current(tmp_path):
+    """Rebuild et pin dont les images sont ABSENTES localement : repli sur le
+    socle courant (tête du vivant, SANS fetch — ruling T6) ; le ``.env`` final
+    est ré-épinglé à la version du socle matérialisé et le plan porte
+    ``rebuild_realigned`` avec le pin d'origine."""
+    fx = helpers.make_app_parc(tmp_path)                                  # pas de release : rebuild pur
+    _set_env(fx, {"APP_SOCLE_VERSION": "2.48.1"})                        # images supprimées de l'hôte
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
+    _docker_failing_all(                                                  # les images du pin manquent…
+        runner, lambda cmd: cmd[:3] == ["docker", "image", "inspect"]
+        and "poulidor/socle-" in cmd[3])
+    tx = _app_tx(fx, runner, extra_request={"rebuild": True})
+    plan = txmod.prepare_app(tx)
+    assert tx.job["state"] == "awaiting_approval"                        # le job déroule
+    assert plan["socle"]["rebuild_realigned"] is True
+    assert plan["socle"]["pin"] == "2.46.0"                              # la tête du vivant
+    assert plan["socle"]["orig_pin"] == "2.48.1"                         # le pin écarté
+    assert plan["socle"]["resolved"] is True
+    # le repli ne fetch PAS le socle : la tête du checkout vivant fait foi
+    assert not [c for c, kw in runner.calls
+                if c[:2] == ["git", "fetch"] and kw.get("cwd") == fx.socle_dir]
+    work_socle = tx.work_dir / "HUBsocle"
+    assert (work_socle / "VERSION").read_text() == "2.46.0\n"            # socle courant matérialisé
+    # le .env final du work space est ré-épinglé au socle courant
+    work_app = tx.work_dir / "APPS" / fx.app_dir.name
+    final_env = (work_app / ".env").read_text(encoding="utf-8")
+    assert "APP_SOCLE_VERSION=2.46.0" in final_env
+
+
+def test_rebuild_socle_pin_honored_when_images_present(tmp_path):
+    """Rebuild et pin dont les images EXISTENT localement : le pin est honoré
+    (comportement d'une update classique) — aucun ré-épinglage, ``.env``
+    inchangé sur cette clé."""
+    fx = helpers.make_app_parc(tmp_path)
+    _set_env(fx, {"APP_SOCLE_VERSION": "2.45.1"})                        # un pin résolvable
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})      # images présentes (défaut)
+    tx = _app_tx(fx, runner, extra_request={"rebuild": True})
+    plan = txmod.prepare_app(tx)
+    assert tx.job["state"] == "awaiting_approval"
+    assert plan["socle"] == {"pin": "2.45.1", "resolved": True}          # pin honoré, rien de plus
+    assert "rebuild_realigned" not in plan["socle"]
+    work_socle = tx.work_dir / "HUBsocle"
+    assert (work_socle / "VERSION").read_text() == "2.45.1\n"            # le work space est au pin
+    # le pin a été résolu dans l'historique FETCHÉ de la source du socle
+    assert [c for c, kw in runner.calls
+            if c[:2] == ["git", "fetch"] and kw.get("cwd") == fx.socle_dir]
+    work_app = tx.work_dir / "APPS" / fx.app_dir.name
+    final_env = (work_app / ".env").read_text(encoding="utf-8")
+    assert "APP_SOCLE_VERSION=2.45.1" in final_env                       # inchangé
+
+
+def test_rebuild_realign_respects_missing_key(tmp_path):
+    """Rebuild d'une app SANS ``APP_SOCLE_VERSION`` (vivant ni exemple) : le
+    socle courant est matérialisé quand même (pas de pin à respecter) mais
+    AUCUNE clé n'est inventée dans le ``.env`` final."""
+    fx = helpers.make_app_parc(tmp_path)
+    _set_env(fx, {"APP_SOCLE_VERSION": None})                            # la clé disparaît
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
+    tx = _app_tx(fx, runner, extra_request={"rebuild": True})
+    plan = txmod.prepare_app(tx)
+    assert tx.job["state"] == "awaiting_approval"
+    assert "rebuild_realigned" not in plan["socle"]                      # rien à ré-épingler
+    work_socle = tx.work_dir / "HUBsocle"
+    assert (work_socle / "VERSION").read_text() == "2.46.0\n"            # socle courant quand même
+    assert "APP_SOCLE_VERSION" not in plan["env"]["added"]               # jamais de clé inventée
+    work_app = tx.work_dir / "APPS" / fx.app_dir.name
+    final_env = (work_app / ".env").read_text(encoding="utf-8")
+    assert "APP_SOCLE_VERSION" not in final_env
+
+
 def test_app_pin_unresolvable_fails_with_remedy(tmp_path):
     # Une release est publiée : sans elle l'app est « déjà à jour » et le
     # court-circuit (avant l'étape socle, cf. ordre du plan) s'appliquerait.
