@@ -1,3 +1,28 @@
+## [0.35.7] - 23 décembre 2026
+
+### ⚡ Intégration continue — suite hermétique à l'environnement git et systemd de l'hôte
+- Garde `pytest_configure` du conftest : une `GIT_CONFIG_GLOBAL` de test
+  (identité neutre, `gpgsign=false`, `protocol.file.allow=always`,
+  `init.defaultBranch=main`) remplace la config git globale du poste pour
+  tous les subprocess git de la suite, y compris les clones enfants lancés
+  par `git submodule update` (git ≥ 2.32). Sur le runner CI (aucune config
+  globale), les commits des scénarios mouraient en exit 128 (« Please tell
+  me who you are ») et les `submodule update` sur chemins locaux en
+  exit 1 (« transport 'file' not allowed » — la config repo-locale du
+  superprojet ne se propage pas aux clones enfants) : 36 des 39 échecs du
+  run 51241590295, verts en local uniquement par grâce de la config du
+  poste.
+- `test_park_checks` : `protocol.file.allow=always` passe de la config
+  repo-locale (qui ne se propage pas) au `-c` ligne de commande sur
+  `submodule update`, qui se propage — reste utile hors conftest.
+- `test_engine_tx_app` : l'assertion anti-fuite PAT vise désormais les
+  seules clés qui transportent l'en-tête (`GIT_CONFIG_COUNT`,
+  `GIT_CONFIG_KEY_*`, `GIT_CONFIG_VALUE_*`) ; `GIT_CONFIG_GLOBAL`, inerte
+  côté secret, redevient légitime dans l'env forwardée par `_git_env`.
+- Verdicts `systemctl is-active` simulés (inactif → cp + daemon-reload +
+  enable ; actif → restart, test miroir) : les tests d'installation d'unit
+  atelier/update ne dépendent plus de l'état réel des services de l'hôte
+  (3 échecs restants du run 51241590295 sur un runner sans systemd).
 ## [0.35.6] - 23 décembre 2026
 
 ### ⚡ Intégration continue — suite hermétique à la toolchain docker de l'hôte

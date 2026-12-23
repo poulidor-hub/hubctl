@@ -1,6 +1,6 @@
 # Hubctl — Pilotage du parc POULIDOR
 
-![version](https://img.shields.io/badge/version-0.35.6-blue)
+![version](https://img.shields.io/badge/version-0.35.7-blue)
 
 Outil unique d'administration du parc : **TUI interactive** (dashboard, menus, coffre)
 et **CLI non-interactive** pour le déploiement, la mise à jour, les ateliers de
