@@ -419,16 +419,18 @@ def _remove_container() -> None:
 
 
 _WORKSPACE_STAMP_RE = re.compile(r"\d{8}-\d{6}")
+_WORKSPACE_DEBUG_PREFIX = "debug-"  # espace de travail de débogage manuel (ex. debug-c4)
 _PURGE_AGE_S = 24 * 3600  # stamps de plus de 24 h : restes de runs passés
 
 
 def _purge_old_workspaces(max_age_s: int = _PURGE_AGE_S) -> None:
-    """Purge les workspaces horodatés des runs précédents (> 24 h) — chaque
-    run crée un répertoire de plusieurs Go (pgdump extrait ≈ taille du
-    snapshot) : sans purge, accumulation NON BORNÉE sous PARC_ROOT, disque
-    saturé silencieusement et pré-check 3× en error/disk permanent
-    (fix review round 1). Best-effort, miroir ``_remove_container`` :
-    jamais fatal ; les entrées non conventionnelles ne sont pas touchées."""
+    """Purge les workspaces des runs précédents (> 24 h) — stamps horodatés
+    et espaces de débogage ``debug-*``, même rétention — chaque run crée un
+    répertoire de plusieurs Go (pgdump extrait ≈ taille du snapshot) : sans
+    purge, accumulation NON BORNÉE sous PARC_ROOT, disque saturé
+    silencieusement et pré-check 3× en error/disk permanent (fix review
+    round 1). Best-effort, miroir ``_remove_container`` : jamais fatal ;
+    les entrées non conventionnelles ne sont pas touchées."""
     base = hub_state._runtime_dir("verify")
     try:
         entries = list(base.iterdir())
@@ -437,7 +439,9 @@ def _purge_old_workspaces(max_age_s: int = _PURGE_AGE_S) -> None:
     cutoff = time.time() - max_age_s
     for entry in entries:
         try:
-            if not entry.is_dir() or not _WORKSPACE_STAMP_RE.fullmatch(entry.name):
+            if not entry.is_dir() or not (
+                    _WORKSPACE_STAMP_RE.fullmatch(entry.name)
+                    or entry.name.startswith(_WORKSPACE_DEBUG_PREFIX)):
                 continue
             if entry.stat().st_mtime < cutoff:
                 shutil.rmtree(entry, ignore_errors=True)
