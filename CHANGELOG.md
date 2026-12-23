@@ -1,3 +1,8 @@
+## [0.36.1] - 23 décembre 2026
+
+### ⚡ Intégration continue
+- Job `version-sync` dans la CI : le dépôt se contrôle lui-même via `hubctl release check` à chaque push (cohérence VERSION/CHANGELOG/badge bloquante, ordre informationnel).
+
 ## [0.36.0] - 23 décembre 2026
 
 ### 🏭 Nouvelle commande `hubctl release` — gardes de version du parc (T3, option A)
