@@ -487,6 +487,83 @@ def test_purge_stamps_anciens_bornee(tmp_path, monkeypatch):
     assert base.exists()
 
 
+def _runtime_verify(monkeypatch, tmp_path, base):
+    """La purge voit ``base`` comme runtime dir ``verify`` (pattern des
+    tests de purge ci-dessus) ; ``base`` peut être un vrai dossier ou un
+    objet duck-typé donnant l'ordre de parcours via ``iterdir()``."""
+    from hubctl_cli import hub_state
+    monkeypatch.setattr(hub_state, "_runtime_dir",
+                        lambda name, *a, **k: base if name == "verify" else tmp_path / name)
+
+
+def test_purge_espaces_debug_anciens_bornee(tmp_path, monkeypatch):
+    """Espace de travail de débogage ``debug-<suffixe>`` (nommé hors de la
+    convention ``\\d{8}-\\d{6}``) : même rétention que les stamps — ancien
+    (> 24 h) purgé, récent (< 24 h) conservé. Seuls des DOSSIERS sont des
+    espaces de travail : un fichier ``debug-*`` n'est pas touché."""
+    base = tmp_path / "verify"
+    base.mkdir()
+    old = base / "debug-c4"
+    (old / "postgres").mkdir(parents=True)
+    (old / "postgres" / "full_dump.pgdump").write_bytes(b"x" * 1024)
+    vieux = time.time() - 25 * 3600
+    os.utime(old, (vieux, vieux))
+    recent = base / "debug-en-cours"
+    recent.mkdir()
+    fraiche = time.time() - 23 * 3600          # juste sous la rétention
+    os.utime(recent, (fraiche, fraiche))
+    fichier = base / "debug-journal.log"
+    fichier.write_text("trace")
+
+    _runtime_verify(monkeypatch, tmp_path, base)
+    vault_verify._purge_old_workspaces()
+    assert not old.exists(), "espace debug-* > 24 h non purgé"
+    assert recent.exists(), "espace debug-* récent supprimé à tort"
+    assert fichier.exists(), \
+        "fichier debug-* supprimé à tort (la purge ne vise que des dossiers)"
+    assert base.exists()
+
+
+def test_purge_espace_debug_illisible_ne_bloque_pas_la_purge(tmp_path, monkeypatch):
+    """Même comportement sur erreur que les stamps (best-effort, miroir
+    ``_remove_container``) : une erreur d'exploration sur un espace
+    ``debug-*`` — ici un dossier disparu entre ``iterdir()`` et
+    ``stat()`` — n'est jamais fatale et n'arrête pas la purge des autres
+    entrées."""
+    casse = tmp_path / "verify" / "debug-casse"
+    casse.mkdir(parents=True)
+    old = tmp_path / "verify" / "20260101-030000"
+    old.mkdir()
+    vieux = time.time() - 25 * 3600
+    os.utime(casse, (vieux, vieux))
+    os.utime(old, (vieux, vieux))
+
+    # Parcours déterministe : l'entrée cassée AVANT le stamp, sinon le test
+    # ne prouverait rien (le stamp serait purgé avant que l'erreur survienne).
+    parcours = [casse, old]
+
+    class _Runtime:
+        def iterdir(self):
+            return iter(parcours)
+
+    _runtime_verify(monkeypatch, tmp_path, _Runtime())
+    vrai_stat = Path.stat
+
+    def stat_vole(self, *args, **kwargs):
+        if self.name == "debug-casse":
+            raise FileNotFoundError(2, "No such file or directory (simulé)")
+        return vrai_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat_vole)
+
+    vault_verify._purge_old_workspaces()  # ne lève jamais
+
+    assert not old.exists(), \
+        "une erreur sur un espace debug-* a bloqué la purge des stamps"
+    monkeypatch.undo()
+    assert casse.exists(), "espace debug-* illisible supprimé à tort"
+
+
 def test_run_purge_les_stamps_anciens_au_demarrage(tmp_path, monkeypatch, snaps, secrets_ok, vault_ok):
     """verify_restoration déclenche la purge au début du run (chemin par
     défaut, workspace non injecté)."""
