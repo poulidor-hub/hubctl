@@ -3213,8 +3213,14 @@ def render_app_plan(plan: dict) -> str:
     if socle:
         pin = str(socle.get("pin") or "?")
         resolved = socle.get("resolved")
-        lines.append(f"  socle : pin {pin}, "
-                     + (f"résolu : {resolved}" if resolved else "non résolu"))
+        line = (f"  socle : pin {pin}, "
+                + (f"résolu : {resolved}" if resolved else "non résolu"))
+        if socle.get("rebuild_realigned"):
+            # rebuild réaligné : les images du pin d'origine étaient absentes,
+            # le socle courant a été matérialisé et le .env ré-épinglé
+            orig_pin = str(socle.get("orig_pin") or "?")
+            line += f" — réaligné par rebuild (images de {orig_pin} absentes)"
+        lines.append(line)
     env = _section(plan, "env")
     lines += [f"  .env ajouté : {key}" for key in env.get("added") or []]
     lines += [f"  .env retiré : {key}" for key in env.get("removed") or []]

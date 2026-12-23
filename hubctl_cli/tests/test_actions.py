@@ -418,6 +418,20 @@ def test_render_app_plan_unresolved_socle_and_warnings():
     assert "port 5432 hors postgres" in text
 
 
+def test_render_app_plan_rebuild_realigned_socle():
+    """Socle réaligné par un rebuild : la ligne porte le suffixe avec le pin
+    d'origine écarté — l'admin voit pourquoi son pin n'a pas été suivi.
+    Sans le marqueur (pin honoré), aucun suffixe."""
+    plan = _app_plan(socle={"pin": "2.51.0", "resolved": True,
+                            "rebuild_realigned": True, "orig_pin": "2.48.1"})
+    text = actions.render_app_plan(plan)
+    assert ("socle : pin 2.51.0, résolu : True — réaligné par rebuild "
+            "(images de 2.48.1 absentes)") in text
+    plain = actions.render_app_plan(
+        _app_plan(socle={"pin": "2.45.1", "resolved": True}))
+    assert "réaligné" not in plain
+
+
 def test_render_app_plan_tolerates_missing_sections():
     """Un plan réduit (moteur ancien, court-circuit « déjà à jour ») ne lève
     jamais : seules les sections présentes s'affichent."""

@@ -1466,6 +1466,25 @@ def _ensure_socle_images(tx: AppTx, run: Callable[..., engine_proc.CmdResult],
                        "voir logs/socle_build.log dans le dossier du job")
 
 
+def _socle_images_present(tx: AppTx, pin: str) -> bool:
+    """Vrai si TOUTES les images ``poulidor/socle-*:<pin>`` que
+    :func:`_ensure_socle_images` garantirait existent déjà localement
+    (``docker image inspect`` en lecture seule ; la liste des tags est
+    dérivée du MÊME code que lui — :func:`socle.socle_build_commands`).
+    Consultée par le rebuild pour décider du repli sur le socle courant :
+    images absentes → le pin est écarté (voir ``prepare_app``), jamais une
+    construction d'images de socle anciennes qu'un ``./hubctl socle build``
+    ne reproduirait plus."""
+    for command in socle.socle_build_commands(pin):
+        tag = command[command.index("-t") + 1]
+        result = tx.run(["docker", "image", "inspect", tag],
+                        log_path=tx.log("images"),
+                        timeout=_IMAGE_INSPECT_TIMEOUT)
+        if result.returncode != 0:
+            return False
+    return True
+
+
 def _app_plan(tx: AppTx, **fields) -> dict:
     """Plan d'un job app : les clés du contrat, toutes toujours présentes ;
     ``fields`` remplace les valeurs de l'issue « déjà à jour » (défauts).
@@ -1535,6 +1554,23 @@ def _app_version_alignment(tx: AppTx, work_app: Path,
     return {_APP_VERSION_KEY: to_version}
 
 
+def _rebuild_socle_alignment(tx: AppTx, work_app: Path,
+                             version: str | None) -> dict[str, str] | None:
+    """Ré-épinglage de ``APP_SOCLE_VERSION`` du ``.env`` final d'un rebuild
+    réaligné : la version du socle matérialisé (la tête du vivant) —
+    l'alignement qu'une installation applique (:func:`_render_install_env`).
+    ``None`` si le socle matérialisé n'annonce pas de version ou si l'app ne
+    connaît pas la clé (ni dans son ``.env`` vivant, ni dans l'``.env.example``
+    cible — même garde que :func:`_app_version_alignment`) : jamais de clé
+    inventée."""
+    if not version:
+        return None
+    example = engine_env.parse_env(_read_or_empty(work_app / ".env.example"))
+    if _SOCLE_PIN_KEY not in example and _SOCLE_PIN_KEY not in tx.env:
+        return None
+    return {_SOCLE_PIN_KEY: version}
+
+
 def _undo_own_rollback_tags_app(tx: AppTx, images: list[list[str]]) -> None:
     """Fin de préparation d'app sans étiquette posée (requête sans identité
     complète, refus avant le build) : rien à défaire — et ``tx.project``
@@ -1576,6 +1612,16 @@ def prepare_app(tx: AppTx) -> dict | None:
         # court-circuit « déjà à jour » ne s'applique pas à elle.
         rebuild = bool((tx.job.get("request") or {}).get("rebuild"))
         pin = _app_socle_pin(tx)
+        rebuild_realigned = False
+        orig_pin = pin
+        if rebuild and pin and not _socle_images_present(tx, pin):
+            # règle du rebuild (spéc validée du 23/12/2026) : les images du
+            # pin sont absentes de l'hôte — repli sur le SOCLE COURANT (tête
+            # du vivant, sans fetch, ruling T6), le ``.env`` final sera
+            # ré-épinglé à la version matérialisée. Les updates classiques
+            # continuent d'honorer le pin (échec « socle » avec son remède).
+            pin = None
+            rebuild_realigned = True
 
         _save(tx, "preparing", step="prechecks")
         _app_prechecks(tx)
@@ -1616,6 +1662,13 @@ def prepare_app(tx: AppTx) -> dict | None:
                           (tx.socle_dir, socle_sha, work_socle)]
         engine_git.materialize(run, worktree_items,
                                log_path=tx.log("workspace"))
+        if rebuild_realigned:
+            # le socle matérialisé fait foi : sa VERSION est le pin EFFECTIF
+            # du rebuild (le plan le porte avec le pin d'origine écarté, pour
+            # la traçabilité de l'admin)
+            realigned_pin = _read_or_empty(work_socle / "VERSION").strip() or None
+            socle_info = {"pin": realigned_pin, "resolved": True,
+                          "rebuild_realigned": True, "orig_pin": orig_pin}
 
         _save(tx, "preparing", step="env")
         # ``make sync-env`` alignait APP_VERSION (argument de build de l'api
@@ -1623,9 +1676,16 @@ def prepare_app(tx: AppTx) -> dict | None:
         # rejoue pas sync-env, l'alignement vit dans le ``.env`` final —
         # la version cuite au build est celle de la cible. Seulement si l'app
         # connaît cette clé (vivante ou exemple) : jamais de clé inventée.
+        align = _app_version_alignment(tx, work_app, to_version)
+        if rebuild_realigned:
+            # le ré-épinglage du rebuild : APP_SOCLE_VERSION du ``.env``
+            # final à la version du socle matérialisé — seulement si l'app
+            # connaît la clé (vivante ou exemple), jamais de clé inventée
+            realign = _rebuild_socle_alignment(tx, work_app, realigned_pin)
+            if realign:
+                align = {**(align or {}), **realign}
         env_info = _write_final_env(
-            tx, work_app, tx.app_dir / ".env",
-            align=_app_version_alignment(tx, work_app, to_version))
+            tx, work_app, tx.app_dir / ".env", align=align)
 
         _save(tx, "preparing", step="build")
         # AVANT le build : ce que les conteneurs de l'app lancent réellement,
