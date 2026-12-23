@@ -1,3 +1,16 @@
+## [0.37.1] - 23 décembre 2026
+
+### ⚡ Correction : `pg_service` sur les composes multi-postgres
+- La résolution du service PostgreSQL prenait la première image `postgres…` du
+  fichier ; sur un compose multi-postgres (app enveloppant un outil externe avec
+  sa propre base), le `pg_dump` du point de restauration partait sur la base de
+  l'outil (« role … does not exist ») au lieu de celle du service admin. Le
+  `pg_service` préfère désormais le service portant la convention du template
+  (`container_name: ${APP_SLUG}-postgres`) ; sans convention, premier service à
+  image postgres (comportement historique conservé).
+- Aucune donnée affectée : l'échec survenait avant bascule, l'app restait sur
+  ses conteneurs (job `failed`, app saine).
+
 ## [0.37.0] - 23 décembre 2026
 
 ### ⚡ Mode rebuild du moteur — bouton « Rebuild » de la vue Mises à jour (flag `rebuild` sur `POST /jobs`)
