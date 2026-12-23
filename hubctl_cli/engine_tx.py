@@ -351,6 +351,16 @@ def service_images(compose_text: str) -> dict[str, str]:
     return images
 
 
+def service_container_name(compose_text: str, service: str) -> str:
+    """``container_name`` brut d'un service (sans interpolation compose) ;
+    ``''`` s'il n'en déclare pas — même lecture que :func:`service_images`."""
+    for line_service, indent, key in _service_lines(compose_text):
+        if line_service == service and indent == 4 \
+                and key.startswith("container_name:"):
+            return key[len("container_name:"):].strip().strip("\"'")
+    return ""
+
+
 def db_target(tx: HubTx) -> tuple[str, str, str]:
     """(conteneur, utilisateur, base) lus dans le ``.env`` vivant : le
     conteneur du Hub est ``hub-db``, ``POSTGRES_USER`` (défaut ``hubadmin``)
@@ -409,17 +419,32 @@ class AppTx(BaseTx):
 
     @property
     def pg_service(self) -> str:
-        """Service compose portant l'image PostgreSQL (``image: postgres…``) ;
-        ``TxError("db")`` s'il n'y en a pas."""
+        """Service compose portant la base de l'app (``image: postgres…``) ;
+        ``TxError("db")`` s'il n'y en a pas. Un compose peut porter PLUSIEURS
+        services à image postgres (app enveloppant un outil externe avec sa
+        propre base) : la base de l'app est le service qui
+        suit la convention du template — ``container_name:
+        ${APP_SLUG}-postgres`` ; sans cette convention, premier service à
+        image postgres dans l'ordre du fichier (comportement historique)."""
         compose_path = self.app_dir / _APP_COMPOSE
-        for service, image in service_images(
-                _read_or_empty(compose_path)).items():
-            if image.startswith("postgres"):
-                return service
-        raise TxError(
-            "db", f"aucun service à image postgres dans {compose_path}",
-            remedy="le docker-compose.yml de l'app doit porter la base dans "
-                   "un service `image: postgres…`")
+        text = _read_or_empty(compose_path)
+        pg_services = [service for service, image in
+                       service_images(text).items()
+                       if image.startswith("postgres")]
+        if not pg_services:
+            raise TxError(
+                "db", f"aucun service à image postgres dans {compose_path}",
+                remedy="le docker-compose.yml de l'app doit porter la base "
+                       "dans un service `image: postgres…`")
+        slug = self.env.get("APP_SLUG", "").strip()
+        if slug:
+            for service in pg_services:
+                name = service_container_name(text, service)
+                if name == f"{slug}-postgres" or (
+                        name.startswith("${") and "APP_SLUG" in
+                        name.split("}")[0] and name.endswith("-postgres")):
+                    return service
+        return pg_services[0]
 
     def db_target(self, *, secrets: tuple[str, ...] = ()) -> tuple[str, str, str]:
         """(conteneur, utilisateur, base) de l'app : conteneur résolu par les
