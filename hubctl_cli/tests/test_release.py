@@ -1127,6 +1127,82 @@ def test_archive_existant_recoit_le_bloc_sous_son_titre():
         "le nouveau bloc est inséré juste sous le titre (R3)"
 
 
+# ── écritures atomiques (revue I1) ───────────────────────────────────────
+
+
+def test_ecriture_interrompue_laisse_le_fichier_intact():
+    """I1 : un crash entre l'écriture du temporaire et ``os.replace`` ne
+    peut plus tronquer la cible — l'original reste entier, le temporaire
+    est nettoyé, l'erreur remonte."""
+    root = make_type_d("atomic-crash")
+    before = (root / "CHANGELOG.md").read_bytes()
+    with mock.patch.object(release.os, "replace",
+                           side_effect=InterruptedError("crash simulé")):
+        with pytest.raises(InterruptedError):
+            release.insert_entry(root, "9.9.9")
+    assert (root / "CHANGELOG.md").read_bytes() == before, \
+        "le fichier original reste intact si l'écriture échoue avant replace"
+    assert list(root.rglob("*.hubctl-tmp")) == [], "pas de temporaire restant"
+
+
+def test_insert_entry_refuse_le_double_et_necrit_pas():
+    """I1 : le bloc inséré doit apparaître exactement UNE fois dans le
+    résultat — une reprise (même version rejouée le même jour) est
+    refusée AVANT écriture et ne duplique jamais l'entrée."""
+    root = make_type_d("atomic-dup")
+    v = "0.35.7"
+    assert release.insert_entry(root, v)
+    once = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert once.count(release._bump_placeholder(v, None)) == 1
+    with pytest.raises(AssertionError, match="exactement une fois"):
+        release.insert_entry(root, v)  # même jour, même version → bloc identique
+    assert (root / "CHANGELOG.md").read_text(encoding="utf-8") == once, \
+        "le fichier reste à l'état du 1er appel"
+
+
+def test_archive_bloque_la_reprise_apres_crash_entre_deux_ecritures():
+    """I1 : fenêtre de crash après le replace de l'archive mais avant
+    celui du CHANGELOG — une reprise refuse (constat problème) au lieu
+    de ré-insérer le bloc en double dans l'archive."""
+    root = make_type_d("arch-crash")
+    gonfle = changelog(["0.35.7"] + [f"1.2.{i}" for i in range(2059, 59, -1)])
+    (root / "CHANGELOG.md").write_text(gonfle, encoding="utf-8")
+    assert release.cmd_archive(root)[0] == 0
+    archive_apres = (root / "CHANGELOG-ARCHIVE.md").read_bytes()
+    (root / "CHANGELOG.md").write_text(gonfle, encoding="utf-8")  # crash simulé
+    rc, report = release.cmd_archive(root)
+    assert rc == 1 and any(not f.ok for f in report["findings"]), \
+        "la reprise est refusée, pas dupliquée"
+    assert (root / "CHANGELOG-ARCHIVE.md").read_bytes() == archive_apres, \
+        "l'archive reste intacte (aucune seconde insertion)"
+
+
+def test_toutes_les_ecritures_passent_par_le_remplacement_atomique():
+    """I1 : CHAQUE écriture du module passe par le helper atomique
+    (temporaire au même emplacement + os.replace) — espion sur un bump
+    complet (type D) puis une archive, et aucun temporaire restant."""
+    root = make_type_d("atomic-spy")
+    (root / "CHANGELOG.md").write_text(
+        changelog(["0.35.7"] + [f"1.2.{i}" for i in range(2059, 59, -1)]),
+        encoding="utf-8")
+    ecrites: list[str] = []
+    reel = release._atomic_write
+
+    def espion(path, content):
+        ecrites.append(Path(path).name)
+        return reel(path, content)
+
+    with mock.patch.object(release, "_atomic_write", espion):
+        assert release.cmd_bump(root, "patch")[0] == 0
+        rc, report = release.cmd_archive(root)
+        assert rc == 0 and report["moved"] > 0
+    noms = sorted(ecrites)
+    for attendu in ("CHANGELOG.md", "VERSION", "pyproject.toml", "README.md",
+                    "CHANGELOG-ARCHIVE.md"):
+        assert attendu in noms, f"{attendu} doit passer par _atomic_write"
+    assert list(root.rglob("*.hubctl-tmp")) == []
+
+
 # ── branchement CLI (parseur + dispatch) ─────────────────────────────────
 
 

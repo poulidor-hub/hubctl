@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import re
 import subprocess
 import sys
@@ -62,6 +63,27 @@ PLACEHOLDER_MARKERS = ("À compléter", "créée automatiquement par")
 
 MONTHS_FR = ("janvier", "février", "mars", "avril", "mai", "juin", "juillet",
              "août", "septembre", "octobre", "novembre", "décembre")
+
+# ── écritures atomiques (revue I1) ───────────────────────────────────────
+
+
+def _atomic_write(path: Path, content: str) -> None:
+    """Écriture atomique : le contenu est écrit dans un fichier temporaire
+    AU MÊME emplacement (donc même filesystem), puis ``os.replace`` — un
+    renommage atomique. Une interruption (Ctrl-C, disque plein, erreur
+    d'encodage) laisse la cible intacte au lieu de la tronquer (un
+    CHANGELOG de plusieurs centaines de Ko n'est jamais perdu) et le
+    temporaire est nettoyé. TOUTE écriture du module passe par ici."""
+    tmp = path.with_name(f"{path.name}.hubctl-tmp")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 # ── dérivés contrôlés (C5) par type (conception §4) ─────────────────────
 # ancre = regex dont le groupe 1 est la version ; plusieurs correspondances
@@ -273,6 +295,18 @@ def _vkey(v: str) -> tuple[int, int, int]:
     return tuple(int(x) for x in v.split("."))  # type: ignore[return-value]
 
 
+def _bump_placeholder(version: str, titre: str | None) -> str:
+    """Entrée placeholder posée EN TÊTE par ``bump`` (marqueur C3 « À
+    compléter ») — définition unique, partagée par insert_entry et le
+    rapport de bump."""
+    title = titre or "À compléter"
+    return (f"## [{version}] - {_date_fr()}\n\n"
+            f"### {title}\n\n"
+            f"> ⚠️ Entrée posée par `hubctl release bump` — À compléter avant "
+            f"le commit (`hubctl release check` reste rouge tant que l'entrée "
+            f"n'est pas rédigée).\n\n---\n\n")
+
+
 def insert_entry(root: Path, version: str, *, titre: str | None = None) -> bool:
     """Insère l'entrée placeholder EN TÊTE (avant le premier ``## [``).
 
@@ -282,20 +316,20 @@ def insert_entry(root: Path, version: str, *, titre: str | None = None) -> bool:
     """
     path = root / "CHANGELOG.md"
     content = path.read_text(encoding="utf-8") if path.is_file() else "# Changements\n\n"
-    title = titre or "À compléter"
-    entry = (
-        f"## [{version}] - {_date_fr()}\n\n"
-        f"### {title}\n\n"
-        f"> ⚠️ Entrée posée par `hubctl release bump` — À compléter avant le "
-        f"commit (`hubctl release check` reste rouge tant que l'entrée n'est "
-        f"pas rédigée).\n\n---\n\n"
-    )
+    entry = _bump_placeholder(version, titre)
     m = HEAD_ENTRY_RE.search(content)
     if m:
         new = content[:m.start()] + entry + content[m.start():]
     else:
         new = content.rstrip("\n") + "\n\n" + entry
-    path.write_text(new, encoding="utf-8")
+    # Garde anti-duplication (revue I1) : le bloc inséré doit apparaître
+    # EXACTEMENT une fois dans le résultat — vérifié AVANT l'écriture, une
+    # reprise après crash ne doit jamais ré-insérer l'entrée.
+    fois = new.count(entry)
+    assert fois == 1, (
+        f"bloc {version} présent {fois} fois dans le résultat — écriture "
+        f"refusée : le bloc inséré doit apparaître exactement une fois")
+    _atomic_write(path, new)
     return True
 
 
@@ -329,7 +363,7 @@ def _deriv_write(path: Path, spec: DerivSpec, new: str) -> bool:
     for anchor in spec.anchors:
         out = anchor.sub(lambda m: m.group(0).replace(m.group("v"), new), out)
     if out != text:
-        path.write_text(out, encoding="utf-8")
+        _atomic_write(path, out)
         return True
     return False
 
@@ -389,7 +423,7 @@ def update_badge(root: Path, kind: str, new: str) -> bool:
     else:
         new_text = BADGE_VERSION_RE.sub(f"badge/version-{new}-blue", text, count=1)
     if new_text != text:
-        readme.write_text(new_text, encoding="utf-8")
+        _atomic_write(readme, new_text)
         return True
     return False
 
@@ -790,7 +824,7 @@ def check_commit_scope(root: Path, layout: Layout) -> Finding:  # C11
         remedy_bits.append(f"sortez du commit de release : {', '.join(plain_extra)}")
     if archive_staged:
         remedy_bits.append(f"{ARCHIVE_NAME} part dans un commit d'archivage "
-                           "sépar (R4)")
+                           "séparé (R4)")
     return Finding(
         check="release.commit-scope", ok=False,
         detail="fichier(s) hors périmètre release : " + ", ".join(extra),
@@ -859,7 +893,7 @@ def _check_collision(root: Path, target: str) -> Finding:  # C10
 
 
 def _write_version_file(path: Path, target: str) -> None:
-    path.write_text(f"{target}\n", encoding="utf-8")
+    _atomic_write(path, f"{target}\n")
 
 
 def _run_tool(args: list[str], cwd: Path) -> Finding:
@@ -930,7 +964,7 @@ def _update_submodule_badges(root: Path, changed: set[str]) -> bool:
             new_text = "".join(rebuilt)
             changed.add("README.md")
     if new_text != text:
-        readme.write_text(new_text, encoding="utf-8")
+        _atomic_write(readme, new_text)
         return True
     return False
 
@@ -962,7 +996,7 @@ def _write_package_lock(path: Path, target: str) -> bool:
     pkgs = data.get("packages")
     if isinstance(pkgs, dict) and isinstance(pkgs.get(""), dict):
         pkgs[""]["version"] = target
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    _atomic_write(path, json.dumps(data, indent=2) + "\n")
     return True
 
 
@@ -1014,15 +1048,14 @@ def _write_source(layout: Layout, level: str, target: str) -> tuple[set[str], Fi
         text = (root / "pyproject.toml").read_text(encoding="utf-8")
         new = PYPROJECT_VERSION_RE.sub(
             lambda m: m.group(0).replace(m.group("v"), target), text, count=1)
-        (root / "pyproject.toml").write_text(new, encoding="utf-8")
+        _atomic_write(root / "pyproject.toml", new)
         changed.add("pyproject.toml")
         return changed, None
     if layout.kind == "F":
         pkg = root / "package.json"
         text = pkg.read_text(encoding="utf-8")
-        pkg.write_text(PACKAGE_VERSION_RE.sub(
-            lambda m: m.group(0).replace(m.group("v"), target), text, count=1),
-            encoding="utf-8")
+        _atomic_write(pkg, PACKAGE_VERSION_RE.sub(
+            lambda m: m.group(0).replace(m.group("v"), target), text, count=1))
         changed.add("package.json")
         lock = root / "package-lock.json"
         if lock.is_file() and _write_package_lock(lock, target):
@@ -1048,15 +1081,6 @@ def _expected_release_files(layout: Layout, changed: set[str],
     files.update(gitlinks)
     existing = sorted(f for f in files if (layout.root / f).exists())
     return existing
-
-
-def _bump_placeholder(version: str, titre: str | None) -> str:
-    title = titre or "À compléter"
-    return (f"## [{version}] - {_date_fr()}\n\n"
-            f"### {title}\n\n"
-            f"> ⚠️ Entrée posée par `hubctl release bump` — À compléter avant "
-            f"le commit (`hubctl release check` reste rouge tant que l'entrée "
-            f"n'est pas rédigée).\n\n---\n\n")
 
 
 def cmd_bump(root: Path, level: str, *, titre: str | None = None,
@@ -1158,8 +1182,9 @@ def cmd_pointer(root: Path, names: list[str],
     wanted: list[str] = []
     for raw in names:
         wanted.extend(part.strip() for part in raw.split(",") if part.strip())
-    declared = {Path(p).name: p for p in submodule_paths(root)}
-    declared.update({p: p for p in submodule_paths(root)})
+    paths = submodule_paths(root)
+    declared = {Path(p).name: p for p in paths}
+    declared.update({p: p for p in paths})
     resolved: list[tuple[str, str, str]] = []  # (path, sha, update-index cmd)
     problems: list[Finding] = []
     for name in wanted:
@@ -1278,14 +1303,28 @@ def cmd_archive(root: Path, *, dry_run: bool = False) -> tuple[int, dict]:
         return 0, report
     if archive_path.is_file():
         arch = archive_path.read_text(encoding="utf-8")
+        if moved_block in arch:
+            # Revue I1 : reprise après interruption entre les DEUX écritures
+            # (archive remplacée, CHANGELOG pas encore) — refuser plutôt que
+            # dupliquer le bloc ; l'état se règle à la main (R4).
+            report["findings"].append(Finding(
+                check="release.archive", ok=False,
+                detail=f"{ARCHIVE_NAME} contient déjà ce bloc — reprise "
+                       "après interruption entre les deux écritures ?",
+                remedy=f"vérifiez {ARCHIVE_NAME} et CHANGELOG.md à la main "
+                       "(commit d'archivage à part, R4)"))
+            return 1, report
         m = re.search(r"(?m)^# .*?\n", arch)
         insert_at = m.end() if m else 0
         sep = "\n" if insert_at < len(arch) and arch[insert_at] != "\n" else ""
         arch = arch[:insert_at] + sep + moved_block + arch[insert_at:]
     else:
         arch = title + moved_block
-    archive_path.write_text(arch, encoding="utf-8")
-    path.write_text(kept_text, encoding="utf-8")
+    # Deux écritures atomiques successives : une interruption entre les
+    # deux os.replace laisse l'archive à jour et le CHANGELOG ancien —
+    # la garde ci-dessus refuse alors la reprise au lieu de dupliquer.
+    _atomic_write(archive_path, arch)
+    _atomic_write(path, kept_text)
     report["git_add"] = ["CHANGELOG.md", ARCHIVE_NAME]
     return 0, report
 
