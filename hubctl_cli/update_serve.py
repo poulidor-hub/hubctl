@@ -872,7 +872,9 @@ def _app_request(body: dict) -> tuple[dict | None, str | None]:
       ou ``"install"`` ; toute autre valeur, absente du domaine ou d'un
       autre type → erreur ;
     - ``identity`` : objet, repris tel quel ;
-    - ``values`` : objet de chaînes, repris tel quel.
+    - ``values`` : objet de chaînes, repris tel quel ;
+    - ``rebuild`` : booléen (reconstruction demandée), repris tel quel —
+      absent, il n'est pas inventé (le moteur lit un défaut false).
 
     Absents, ``identity`` et ``values`` ne sont pas inventés ; présents et
     d'un autre type que leur contrat (``null`` compris) → erreur. Aucune
@@ -897,6 +899,10 @@ def _app_request(body: dict) -> tuple[dict | None, str | None]:
             return None, ('body JSON invalide : {"values": {"CLÉ": "valeur", '
                           "...}} attendu")
         request["values"] = values
+    if "rebuild" in body and not isinstance(body["rebuild"], bool):
+        return None, 'body JSON invalide : {"rebuild": bool} attendu'
+    if body.get("rebuild") is True:
+        request["rebuild"] = True
     return request, None
 
 

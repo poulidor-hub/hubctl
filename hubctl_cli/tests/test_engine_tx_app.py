@@ -607,6 +607,56 @@ def test_app_prepare_already_up_to_date(tmp_path):
     assert not tx.work_dir.exists()                                      # aucun espace de travail
 
 
+def test_rebuild_bypasses_already_up_to_date(tmp_path):
+    """``rebuild: true`` dans la demande et dépôt déjà à la cible : le
+    court-circuit « déjà à jour » est SAUTÉ — la préparation déroule
+    (plan figé, ``awaiting_approval``) et reconstruira les conteneurs sur le
+    code en place (c'est le remède au « rebuild requis » de la vue Mises à
+    jour)."""
+    fx = helpers.make_app_parc(tmp_path)                                  # pas de release : cible == vivant
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
+    tx = _app_tx(fx, runner, extra_request={"rebuild": True})
+    plan = txmod.prepare_app(tx)
+    assert plan["already_up_to_date"] is False
+    assert tx.job["state"] == "awaiting_approval"
+    assert plan["target_sha"] == helpers.app_head(fx)                    # le même code
+    assert (plan["from_version"], plan["to_version"]) == ("4.10.0", "4.10.0")
+    build = [c for c, _ in runner.calls
+             if c[:2] == ["docker", "compose"] and "build" in c]
+    assert build                                                         # le rebuild a lieu
+    assert tx.work_dir.exists()                                          # un espace de travail
+
+
+def test_no_flag_keeps_already_up_to_date(tmp_path):
+    """Régression : sans le drapeau, le même montage reste court-circuité —
+    ``succeeded``/``already_up_to_date``, aucune commande docker."""
+    fx = helpers.make_app_parc(tmp_path)                                  # pas de release
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
+    tx = _app_tx(fx, runner)                                              # pas de rebuild
+    plan = txmod.prepare_app(tx)
+    assert plan["already_up_to_date"] is True
+    assert tx.job["state"] == "succeeded"
+    assert tx.job["verdict"]["reason"] == "already_up_to_date"
+    assert not [c for c, _ in runner.calls if c[0] == "docker"]
+    assert not tx.work_dir.exists()
+
+
+def test_rebuild_with_git_lag_is_normal_update(tmp_path):
+    """``rebuild: true`` mais la cible a de l'avance sur le vivant : l'update
+    normale se déroule (le court-circuit n'aurait pas pris de toute façon) —
+    le work space est à la cible, pas de comportement rebuild particulier."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
+    tx = _app_tx(fx, runner, extra_request={"rebuild": True})
+    plan = txmod.prepare_app(tx)
+    assert plan["already_up_to_date"] is False
+    assert tx.job["state"] == "awaiting_approval"
+    assert (plan["from_version"], plan["to_version"]) == ("4.10.0", "4.11.0")
+    work_app = tx.work_dir / "APPS" / fx.app_dir.name
+    assert (work_app / "VERSION").read_text() == "4.11.0\n"              # workspace à la cible
+
+
 def test_app_pin_unresolvable_fails_with_remedy(tmp_path):
     # Une release est publiée : sans elle l'app est « déjà à jour » et le
     # court-circuit (avant l'étape socle, cf. ordre du plan) s'appliquerait.

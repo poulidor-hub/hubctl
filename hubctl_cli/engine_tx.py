@@ -1571,6 +1571,10 @@ def prepare_app(tx: AppTx) -> dict | None:
             raise TxError("identity", error.detail or error.reason,
                           remedy=error.remedy) from error
         from_version = _read_or_empty(tx.app_dir / "VERSION").strip() or None
+        # ``rebuild`` : la demande demande la RECONSTRUCTION des conteneurs sur
+        # le code en place (vue Mises à jour, « rebuild requis ») — le
+        # court-circuit « déjà à jour » ne s'applique pas à elle.
+        rebuild = bool((tx.job.get("request") or {}).get("rebuild"))
         pin = _app_socle_pin(tx)
 
         _save(tx, "preparing", step="prechecks")
@@ -1586,7 +1590,9 @@ def prepare_app(tx: AppTx) -> dict | None:
         # à partir d'ici TOUTE commande du job rédige le PAT (règle 6)
         run = _with_secrets(tx.run, secrets)
         target_sha, live_sha = _app_target(tx, run, source_url, pat)
-        if target_sha == live_sha:
+        if target_sha == live_sha and not rebuild:
+            # sans ``rebuild``, déjà à la cible → rien à faire (idempotence) ;
+            # avec, le job continue : la reconstruction est le but du job
             return _finish_app_already_up_to_date(
                 tx, source_url, target_sha, from_version, pin)
         to_version = engine_git.target_version(run, tx.app_dir, target_sha,
