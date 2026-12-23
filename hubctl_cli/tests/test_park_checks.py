@@ -371,8 +371,15 @@ def _make_deployment(tmp_path: Path) -> tuple[Path, Path, Path]:
 
     meta = tmp_path / "meta"
     _git("clone", str(meta_origin), str(meta), cwd=tmp_path)
-    _git("config", "protocol.file.allow", "always", cwd=meta)
-    _git("submodule", "update", "--init", "--recursive", cwd=meta)
+    # Le `-c` ligne de commande SE PROPAGE aux processus enfants (les clones
+    # que `submodule update` lance lui-même) ; une config repo-locale du
+    # parent ne s'y propage PAS — sur un poste sans `protocol.file.allow`
+    # global, le transport 'file' est refusé au clone du sous-module
+    # (39 échecs CI du 23/12, run 51240031275). La garde globale de test
+    # (GIT_CONFIG_GLOBAL, conftest) couvre déjà ce cas : le `-c` reste ici
+    # par lisible et pour tout run hors conftest.
+    _git("-c", "protocol.file.allow=always", "submodule", "update",
+         "--init", "--recursive", cwd=meta)
     return meta, meta / "HUB_base", hub_origin
 
 

@@ -670,10 +670,17 @@ def test_app_prepare_redacts_pat_on_every_command(tmp_path):
     assert any(c[0] == "docker" for c, _kw in commands)
     assert all(kw.get("secrets") == ("ghpXYZ123",) for _c, kw in commands)
     # avant le chargement du PAT, la seule commande est la lecture de branche
-    # de la validation d'identité : locale, sans PAT dans l'environnement
+    # de la validation d'identité : locale, sans AUTH git dans l'environnement
+    # — ni GIT_CONFIG_COUNT/GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n, les clés qui
+    # portent l'en-tête PAT. (Les AUTRES clés GIT_CONFIG_* — p.ex.
+    # GIT_CONFIG_GLOBAL posé par l'exploitation ou par le rig de test,
+    # conftest — ne transportent rien de sensible et restent légitimes :
+    # `_git_env` forware os.environ par conception.)
     assert [c for c, _kw in runner.calls[:first_fetch]] == [
         ["git", "rev-parse", "--abbrev-ref", "HEAD"]]
-    assert all("GIT_CONFIG_" not in str(kw.get("env") or {})
+    assert all("GIT_CONFIG_COUNT" not in str(kw.get("env") or {})
+               and "GIT_CONFIG_KEY_" not in str(kw.get("env") or {})
+               and "GIT_CONFIG_VALUE_" not in str(kw.get("env") or {})
                for _c, kw in runner.calls[:first_fetch])
 
 

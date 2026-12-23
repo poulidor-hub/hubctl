@@ -26,11 +26,34 @@ Marqueur :attr:`REAL_VAULT_MARKER` (``real_vault_path``) : le test éprouve la
 résolution RÉELLE du chemin du coffre (``test_vault_path``) — la garde ne
 s'applique pas à lui.
 """
+import os
+import tempfile
+from pathlib import Path
+
 import pytest
 
 from hubctl_cli import hub_state, park_checks
 
 REAL_VAULT_MARKER = "real_vault_path"
+
+# Config git GLOBALE de test : identité neutre, `protocol.file` autorisé,
+# pas de signature. Posée via `GIT_CONFIG_GLOBAL` (git ≥ 2.32) dans
+# `pytest_configure` ci-dessous — elle REMPLACE la config globale du poste
+# pour tous les subprocess git de la suite, y compris les clones enfants
+# que `git submodule update` lance lui-même.
+_TEST_GITCONFIG = """\
+[user]
+\tname = test
+\temail = test@test.local
+[commit]
+\tgpgsign = false
+[tag]
+\tgpgsign = false
+[protocol "file"]
+\tallow = always
+[init]
+\tdefaultBranch = main
+"""
 
 
 def pytest_configure(config):
@@ -42,6 +65,19 @@ def pytest_configure(config):
         "markers",
         "docker : le test démarre de vrais conteneurs (docker CLI) — sauté "
         "si docker est absent/injoignable (convention test_compose_socket_proxy).")
+    # Herméticité git (39 échecs CI du 23/12, run 51240031275) : les fixtures
+    # git des tests s'appuient sans le savoir sur la config git GLOBALE du
+    # poste de développement — `protocol.file.allow = always` (sinon le clone
+    # du sous-module par `git submodule update` meurt : « transport 'file'
+    # not allowed », la config repo-locale du parent ne se propage pas aux
+    # processus enfants) et `user.name`/`user.email` (sinon tout commit dans
+    # un sous-module cloné par git meurt en exit 128). Le runner CI n'a ni
+    # l'un ni l'autre. `GIT_CONFIG_GLOBAL` remplace la config globale du poste
+    # pour toute la suite : même environnement partout, poste de dev comme
+    # runner vierge.
+    cfg = Path(tempfile.gettempdir()) / f"hubctl-tests-gitconfig-{os.getpid()}.ini"
+    cfg.write_text(_TEST_GITCONFIG, encoding="utf-8")
+    os.environ["GIT_CONFIG_GLOBAL"] = str(cfg)
 
 
 @pytest.fixture(autouse=True)
