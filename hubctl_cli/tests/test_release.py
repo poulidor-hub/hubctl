@@ -1050,7 +1050,7 @@ def test_pointer_liste_virgule_resolution_nom_ou_chemin():
 def test_pointer_dry_run_necrit_rien():
     root = make_type_g("ptr-dry", init_sub=True)
     before = _snap(root, exclude="HUB_base")
-    new_sha = _sub_release(root, "3.149.5", push=True)
+    _sub_release(root, "3.149.5", push=True)
     rc, report = release.cmd_pointer(root, ["HUB_base"], dry_run=True)
     assert rc == 0 and _snap(root, exclude="HUB_base") == before
     assert "update-index" in (report["plan"] or ""), \
@@ -1168,3 +1168,41 @@ def test_run_cli_bump_niveau_invalide_est_un_usage(capsys):
     args = argparse.Namespace(release_command="bump", level="hebdo",
                               root=None, titre=None, dry_run=False)
     assert release.run_cli(args) == 2
+
+
+# ── faux positifs trouvés sur le parc réel (validation --all) ────────────
+
+
+def test_c5_package_lock_ne_juge_pas_les_versions_des_dependances():
+    """Ancre générique sur package-lock = faux positifs (versions des deps
+    du vrai HUBCSS). Seules racine et packages[""] sont jugées."""
+    root = make_type_f("c5-lock")
+    lock = json.loads((root / "package-lock.json").read_text(encoding="utf-8"))
+    lock["node_modules/react"] = {"version": "19.3.1"}
+    lock["packages"]["node_modules/react"] = {"version": "19.3.1"}
+    (root / "package-lock.json").write_text(
+        json.dumps(lock, indent=2) + "\n", encoding="utf-8")
+    f = _checks(release.run_checks(root))["release.derivatives"]
+    assert f.ok, f.detail
+
+
+def test_c5_package_lock_dedracine_est_un_probleme():
+    root = make_type_f("c5-lock-bad")
+    lock = json.loads((root / "package-lock.json").read_text(encoding="utf-8"))
+    lock["version"] = "0.3.8"  # racine en retard sur package.json 0.3.9
+    (root / "package-lock.json").write_text(
+        json.dumps(lock, indent=2) + "\n", encoding="utf-8")
+    f = _checks(release.run_checks(root))["release.derivatives"]
+    assert not f.ok and "0.3.8" in f.detail
+
+
+def test_c5_backend_main_mode_app_version_est_legitime():
+    """bump_version.py : version=APP_VERSION dans backend/main.py est un mode
+    supporté (« ✅ version via APP_VERSION ») — pas une dérive."""
+    root = make_type_b("c5-appversion")
+    (root / "backend/main.py").write_text(
+        'version = APP_VERSION  # lu depuis VERSION\n', encoding="utf-8")
+    findings = release.run_checks(root)
+    f = _checks(findings)["release.derivatives"]
+    assert f.ok and f.info, "ancre absente = informationnel, jamais bloquant"
+    assert not _problems(findings)

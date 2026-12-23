@@ -39,7 +39,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import os
 import re
 import subprocess
 import sys
@@ -103,7 +102,9 @@ DERIVATIVES: dict[str, tuple[DerivSpec, ...]] = {
     "C": (DerivSpec("backend/hub_socle/__version.py", (PY_VERSION_RE,)),
           DerivSpec("frontend/package.json", (PACKAGE_VERSION_RE,))),
     "E": (),
-    "F": (DerivSpec("package-lock.json", (PACKAGE_VERSION_RE,), multiple=True),),
+    # package-lock.json a son contrôle dédié (versions racine + packages[""],
+    # jamais celles des dépendances) — voir check_package_lock.
+    "F": (),
 }
 
 
@@ -516,11 +517,20 @@ def check_derivatives(root: Path, layout: Layout, version: str) -> Finding:  # C
             absent.append(spec.path)
             continue
         if not seen:
-            drifts.append(f"{spec.path} : version introuvable aux ancres")
+            # pas de version aux ancres : mode légitime du natif (ex.
+            # backend/main.py avec version=APP_VERSION) — signalé, pas une
+            # dérive (bump_version.py : « version via APP_VERSION » = ✅)
+            absent.append(spec.path)
             continue
         bad = sorted({v for v in seen if v != version})
         if bad:
             drifts.append(f"{spec.path} : {'/'.join(bad)} au lieu de {version}")
+    if layout.kind == "F":
+        lock_finding = check_package_lock(root, version)
+        if not lock_finding.ok:
+            drifts.append(lock_finding.detail)
+        elif lock_finding.info:
+            absent.append("package-lock.json")
     if drifts:
         return Finding(
             check="release.derivatives", ok=False,
@@ -529,9 +539,40 @@ def check_derivatives(root: Path, layout: Layout, version: str) -> Finding:  # C
                    "hubctl release bump)")
     if absent:
         return _info("release.derivatives",
-                     "dérivé(s) absent(s), non contrôlé(s) : " + ", ".join(absent))
+                     "dérivé(s) absent(s) ou sans version aux ancres "
+                     "(mode APP_VERSION légitime), non contrôlé(s) : "
+                     + ", ".join(absent))
     return Finding(check="release.derivatives", ok=True,
                    detail="dérivés alignés" if specs else "pas de dérivé pour ce type")
+
+
+def check_package_lock(root: Path, version: str) -> Finding:
+    """package-lock.json : versions racine et packages[""] seulement —
+    jamais celles des dépendances (faux positif de l'ancre générique)."""
+    path = root / "package-lock.json"
+    if not path.is_file():
+        return _info("release.package-lock", "package-lock.json absent")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return Finding(check="release.package-lock", ok=False,
+                       detail="package-lock.json illisible (JSON invalide)",
+                       remedy="regénérez le lock (npm install) avant la release")
+    seen: dict = {"racine": data.get("version")
+                  if isinstance(data, dict) else None}
+    pkgs = data.get("packages") if isinstance(data, dict) else None
+    if isinstance(pkgs, dict) and isinstance(pkgs.get(""), dict):
+        seen['packages[""]'] = pkgs[""].get("version")
+    bad = {k: v for k, v in seen.items() if v != version}
+    if bad:
+        return Finding(
+            check="release.package-lock", ok=False,
+            detail="package-lock.json : "
+                   + ", ".join(f"{k}={v}" for k, v in bad.items())
+                   + f" au lieu de {version}",
+            remedy="npm install (resync du lock) puis relancez le bump")
+    return Finding(check="release.package-lock", ok=True,
+                   detail='package-lock.json aligné (racine + packages[""])')
 
 
 def check_badge(root: Path, layout: Layout, version: str) -> Finding:  # C6
@@ -1230,7 +1271,7 @@ def cmd_archive(root: Path, *, dry_run: bool = False) -> tuple[int, dict]:
             f"[{ARCHIVE_NAME}]({ARCHIVE_NAME})_\n")
     kept_text = header + "".join(b for _, b in kept) + link
     archive_path = root / ARCHIVE_NAME
-    title = f"# CHANGELOG — archive\n\n"
+    title = "# CHANGELOG — archive\n\n"
     if dry_run:
         report["plan"] = (f"{len(moved)} entrée(s) → {ARCHIVE_NAME} (sous le "
                           f"titre) ; {len(kept)} entrée(s) gardées + lien")
