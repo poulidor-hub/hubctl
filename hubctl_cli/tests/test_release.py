@@ -704,7 +704,19 @@ def test_c11_sans_staged_pas_de_controle():
 
 
 def test_c11_staged_dans_le_perimetre_ok():
+    """Post-bump simulé : les 4 fichiers du commit de release du type D,
+    réellement modifiés (sinon l'index serait vide et C11 info)."""
     root = make_type_d("c11-ok")
+    (root / "VERSION").write_text("0.35.8\n", encoding="utf-8")
+    cl = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    first = cl.index("## [")
+    (root / "CHANGELOG.md").write_text(
+        cl[:first] + "## [0.35.8] - date\n\nentrée rédigée\n\n" + cl[first:],
+        encoding="utf-8")
+    (root / "hubctl_cli/pyproject.toml").write_text(
+        '[project]\nname = "hubctl-cli"\nversion = "0.35.8"\n',
+        encoding="utf-8")
+    (root / "README.md").write_text(readme_badge("0.35.8"), encoding="utf-8")
     _stage(root, "VERSION", "CHANGELOG.md", "hubctl_cli/pyproject.toml",
            "README.md")
     f = _checks(release.run_checks(root, staged=True))["release.commit-scope"]

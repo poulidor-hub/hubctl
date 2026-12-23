@@ -725,10 +725,11 @@ def check_commit_scope(root: Path, layout: Layout) -> Finding:  # C11
     à part)."""
     allowed = {layout.source, "CHANGELOG.md"}
     allowed.update(spec.path for spec in DERIVATIVES[layout.kind])
+    if badge_file_for(root, layout.kind) is not None:
+        allowed.add("README.md")  # le badge fait partie du commit de release
     if layout.kind == "G":
-        # badge méta + fichiers « version affichée » (conception §4 : les
-        # dérivés du G sont README.md, guide.js et les pages data-parc-version)
-        allowed.add("README.md")
+        # fichiers « version affichée » (conception §4 : README, guide.js,
+        # pages data-parc-version)
         allowed.update(str(p.relative_to(root)) for p in display_files(root))
         allowed.update(submodule_paths(root))
     staged = _staged_files(root)
