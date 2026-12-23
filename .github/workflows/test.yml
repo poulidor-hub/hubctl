@@ -1,0 +1,25 @@
+name: test
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # requirements.txt : dépendances runtime du launcher ./hubctl.
+      # L'extra dev apporte pytest, pytest-asyncio (tests async de
+      # debug_agent) et httpx — même installation que le README.
+      - run: pip install -r hubctl_cli/requirements.txt
+      - run: pip install -e "hubctl_cli[dev]"
+      - run: python -m pytest hubctl_cli/tests hubctl_cli/debug_agent/tests -q
