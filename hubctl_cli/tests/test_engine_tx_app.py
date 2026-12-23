@@ -271,6 +271,46 @@ def test_apptx_pg_service_missing_is_a_db_error(tmp_path, compose):
     assert excinfo.value.reason == "db"
 
 
+def test_apptx_pg_service_prefers_app_slug_postgres_container(tmp_path):
+    """Compose multi-postgres (app enveloppant un outil externe avec sa
+    propre base) : la base de l'app est le service qui suit la convention
+    du template — ``container_name: ${APP_SLUG}-postgres`` — pas la
+    première image postgres du fichier."""
+    fx = helpers.make_app_parc(tmp_path)
+    (fx.app_dir / "docker-compose.yml").write_text(
+        "services:\n"
+        "  outil-db:\n"
+        "    image: postgres:15-alpine\n"
+        "    container_name: ${APP_SLUG:-mon-app}-db\n"
+        "  postgres:\n"
+        "    image: postgres:15-alpine\n"
+        "    container_name: ${APP_SLUG}-postgres\n"
+        "  api:\n"
+        "    build:\n"
+        "      context: .\n",
+        encoding="utf-8")
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}))
+    assert tx.pg_service == "postgres"
+
+
+def test_apptx_pg_service_first_postgres_without_convention(tmp_path):
+    """Sans convention ``container_name: ${APP_SLUG}-postgres`` : premier
+    service à image postgres, ordre du fichier (comportement historique
+    conservé)."""
+    fx = helpers.make_app_parc(tmp_path)
+    (fx.app_dir / "docker-compose.yml").write_text(
+        "services:\n"
+        "  base_outil:\n"
+        "    image: postgres:15-alpine\n"
+        "    container_name: outil-db\n"
+        "  base_app:\n"
+        "    image: postgres:16-bookworm\n"
+        "    container_name: autre-nom\n",
+        encoding="utf-8")
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}))
+    assert tx.pg_service == "base_outil"
+
+
 def test_apptx_db_target_resolves_container_by_labels(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
     runner = helpers.HybridRunner(stdout={"docker": "nom-reel-postgres\n"})
