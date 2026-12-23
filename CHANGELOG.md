@@ -29,8 +29,15 @@
   `HUBsocle`, D hubctl, E `hub-mcp`, F `HUBCSS`, G méta) dans l'ordre de la
   conception task-12 §4 ; sortie `--json` pour la CI, `--all` = méta +
   sous-modules. Préflights des commandes mutantes : dépôt git, branche
-  attachée, source propre. 83 tests dédiés (fixtures de dépôts git sous
+  attachée, source propre. 90 tests dédiés (fixtures de dépôts git sous
   `/tmp/opencode`, zéro réseau, zéro docker).
+- Écritures atomiques (revue I1) : chaque écriture du module (CHANGELOG,
+  VERSION, pyproject, package.json, badge, archive) passe par un temporaire
+  au même emplacement puis `os.replace` — une interruption ne peut plus
+  tronquer un CHANGELOG ; le bloc inséré par `bump` est vérifié présent
+  exactement une fois AVANT écriture (anti-duplication), et `archive`
+  refuse de ré-insérer un bloc déjà présent dans l'archive (reprise après
+  crash entre les deux écritures).
 
 ---
 
