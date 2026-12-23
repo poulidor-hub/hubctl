@@ -1,3 +1,15 @@
+## [0.35.5] - 23 décembre 2026
+
+### ⚡ Débogage et dépendances
+- `mcp` épinglé à `>=1,<2` : l'API utilisée par `hubctl debug` a disparu de mcp 2.0.
+- Les tests de `debug_agent` entrent dans le chemin pytest documenté et dans la CI.
+
+### ⚡ Coffre
+- Les espaces de travail de vérification nommés `debug-*` sont purgés comme les autres.
+
+### ⚡ Ménage
+- Retrait de `animations/` (12 Mo, aucun import). `pyproject.toml` aligné sur `VERSION`.
+
 ## [0.35.4] - 18 décembre 2026
 
 ### 🔏 Vérification du checksum du pgdump (chaîne consommateur C4-bis)
