@@ -18,6 +18,15 @@ import pytest
 from hubctl_cli import park_checks
 from hubctl_cli.park_checks import Finding
 
+# Les VRAIES fonctions de lecture, capturées à l'import du module — avant
+# toute fixture : la garde autouse `_host_toolchain_deterministe` (conftest)
+# remplace ces attributs pendant chaque test (suite hermétique à la toolchain
+# docker de l'hôte). Les tests qui éprouvent les helpers EUX-MÊMES (parse,
+# tolérance subprocess) les ré-installent depuis ces références — leur patch,
+# posé après la garde, gagne ; la garde est annulée à son teardown.
+_COMPOSE_VERSION_REELLE = park_checks._compose_version
+_BUILDX_VERSION_REELLE = park_checks._buildx_version
+
 
 def _git(*args: str, cwd: Path) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True,
@@ -1102,12 +1111,14 @@ class TestToolchain:
 
     def test_compose_version_parse_short(self, monkeypatch):
         """`docker compose version --short` → « 5.8.1 » → (5, 8, 1)."""
+        monkeypatch.setattr(park_checks, "_compose_version", _COMPOSE_VERSION_REELLE)
         monkeypatch.setattr(park_checks.subprocess, "run",
                             lambda *a, **k: self._proc(stdout="5.8.1\n"))
         assert park_checks._compose_version() == (5, 8, 1)
 
     def test_buildx_version_parse_regex_v(self, monkeypatch):
         """`docker buildx version` → « …buildx v0.39.1 … » → (0, 39, 1)."""
+        monkeypatch.setattr(park_checks, "_buildx_version", _BUILDX_VERSION_REELLE)
         monkeypatch.setattr(
             park_checks.subprocess, "run",
             lambda *a, **k: self._proc(
@@ -1117,6 +1128,8 @@ class TestToolchain:
     def test_helpers_silencieux_si_commande_en_erreur(self, monkeypatch):
         """rc != 0 ou docker absent (FileNotFoundError) → None, jamais une
         exception remontée au doctor."""
+        monkeypatch.setattr(park_checks, "_compose_version", _COMPOSE_VERSION_REELLE)
+        monkeypatch.setattr(park_checks, "_buildx_version", _BUILDX_VERSION_REELLE)
         monkeypatch.setattr(park_checks.subprocess, "run",
                             lambda *a, **k: self._proc(returncode=1))
         assert park_checks._compose_version() is None
@@ -1131,6 +1144,8 @@ class TestToolchain:
 
     def test_helpers_silencieux_si_sortie_inattendue(self, monkeypatch):
         """Sortie sans version parsable → None (aucun crash doctor)."""
+        monkeypatch.setattr(park_checks, "_compose_version", _COMPOSE_VERSION_REELLE)
+        monkeypatch.setattr(park_checks, "_buildx_version", _BUILDX_VERSION_REELLE)
         monkeypatch.setattr(park_checks.subprocess, "run",
                             lambda *a, **k: self._proc(stdout="n'importe quoi"))
         assert park_checks._compose_version() is None

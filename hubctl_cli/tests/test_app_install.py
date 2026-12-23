@@ -693,6 +693,27 @@ def test_install_shows_a_neutral_verdict_without_warning(b, admin_pw):
     assert "⚠" not in out and "CA du Hub" not in out and "auto-signé" not in out
 
 
+def test_install_warns_on_a_stale_host_toolchain_and_still_installs(b, admin_pw, monkeypatch):
+    """Toolchain de l'hôte EN RETARD (compose 5.1.3 < 5.7.0, buildx 0.39.1
+    ≥ 0.37.2) : le précheck prévient AVANT le clone — ⚠ non bloquant,
+    l'installation réussit — et l'avertissement reste dans la section
+    précheck : le verdict lui-même n'en gagne aucun. Versions re-simulées
+    à la source (`park_checks`) PAR-DESSUS la garde hermétique du conftest
+    (combo conforme → silence) : ce test prouve que le flow d'installation
+    réel rend toujours le ⚠ `toolchain.compose`, quel que soit l'hôte
+    (run CI 51232404586)."""
+    monkeypatch.setattr(actions.park_checks, "_compose_version", lambda: (5, 1, 3))
+    monkeypatch.setattr(actions.park_checks, "_buildx_version", lambda: (0, 39, 1))
+    spy = _SpyClient(b, finalize={"cert": "unknown", "coffre": "skipped"})
+    b.shell.add("app-exemple")
+    assert b.install(_u("app-exemple"), client=spy) == 0
+    out = b.out()
+    assert "⚠ docker compose v5.1.3 < 5.7.0" in out       # l'avertissement apparaît
+    assert out.index("⚠ docker compose") < out.index("1/1 app(s) en service")
+    assert "1/1 app(s) en service" in out                  # non bloquant : app en service
+    assert "auto-signé" not in out                         # le verdict reste neutre
+
+
 def test_install_tolerates_a_verdict_without_finalize(b, admin_pw):
     """Transition : un démon ancien rend un verdict sans `finalize` — la CLI
     n'échoue pas (« — » dans la colonne), et n'affiche rien qu'elle ne sait."""

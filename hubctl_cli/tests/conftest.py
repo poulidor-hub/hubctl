@@ -28,7 +28,7 @@ s'applique pas à lui.
 """
 import pytest
 
-from hubctl_cli import hub_state
+from hubctl_cli import hub_state, park_checks
 
 REAL_VAULT_MARKER = "real_vault_path"
 
@@ -54,3 +54,25 @@ def _no_real_vault(request, monkeypatch, tmp_path_factory):
     coffre = tmp_path_factory.mktemp("coffre-absent")
     monkeypatch.setattr(hub_state, "vault_dir", lambda *a, **k: coffre)
     return coffre
+
+
+@pytest.fixture(autouse=True)
+def _host_toolchain_deterministe(monkeypatch):
+    """Sondes toolchain docker simulées À LEUR SOURCE (``park_checks``) :
+    la suite ne lit plus les versions réelles de ``docker compose``/``buildx``
+    de l'hôte. Sur le runner CI (ubuntu-latest : compose v5.1.3, buildx
+    v0.39.1), le finding ``toolchain.compose`` du précheck fuyait dans la
+    sortie d'install/doctor/status/categorize/atelier/update/meta et faisait
+    échouer ~22 tests qui supposent une sortie propre (run 51232404586) —
+    en local, un compose ≥ 5.7.0 rendait ces mêmes tests verts : la suite
+    n'était pas hermétique. Combo simulé conforme (5.8.1 + 0.39.1, versions
+    réelles du labo cadrage-d29) → silence partout, sur tout hôte.
+
+    Les tests du COMPORTEMENT du check re-simulent leurs propres versions
+    après cette garde — leur patch, posé plus tard, gagne : ``TestToolchain``
+    (test_park_checks), ``_patch_precheck_env`` (test_actions), et le cas
+    « hôte en retard » de test_app_install qui prouve que le ⚠ reste rendu
+    dans le flow d'installation réel.
+    """
+    monkeypatch.setattr(park_checks, "_compose_version", lambda: (5, 8, 1))
+    monkeypatch.setattr(park_checks, "_buildx_version", lambda: (0, 39, 1))
