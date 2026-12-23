@@ -30,7 +30,9 @@ Fix attendu :
 import io
 import shutil
 import sys
+import types
 from pathlib import Path
+from unittest import mock
 
 import pytest
 from rich.console import Console
@@ -580,6 +582,13 @@ def test_atelier_unit_is_reinstalled_when_the_render_changes(monkeypatch, tmp_pa
     _service_env(monkeypatch, tmp_path)
     monkeypatch.setattr(hub_state, "vault_dir", lambda *a, **k: tmp_path / "vault")
     cmds = _unit_recorder(monkeypatch)
+    # État du service simulé INACTIF : la sonde `systemctl is-active` réelle
+    # rendait « mis à jour » sur un poste où le service tourne et « posé et
+    # activé » sur un hôte sans systemd (runner CI) — verdict non déterministe.
+    monkeypatch.setattr(
+        actions.subprocess, "run",
+        mock.Mock(return_value=types.SimpleNamespace(
+            returncode=3, stdout="inactive\n", stderr="")))
     Path(actions._ATELIER_UNIT_GABARIT).write_text("[Service]\nExecStart=/nouveau\n", encoding="utf-8")
     Path(actions._ATELIER_UNIT).write_text("[Service]\nExecStart=/ancien\n", encoding="utf-8")
 
@@ -588,7 +597,7 @@ def test_atelier_unit_is_reinstalled_when_the_render_changes(monkeypatch, tmp_pa
     installed = Path(actions._ATELIER_UNIT).read_text(encoding="utf-8")
     assert "/nouveau" in installed and "/ancien" not in installed, "l'unit doit être re-posée depuis le gabarit"
     assert any("daemon-reload" in " ".join(c) for c in cmds)
-    assert "mis à jour" in out.getvalue()
+    assert "posé et activé" in out.getvalue()
 
 
 def test_atelier_unit_identical_and_inactive_is_just_enabled(monkeypatch, tmp_path):
@@ -614,6 +623,11 @@ def test_update_service_is_reinstalled_when_the_render_changes(monkeypatch, tmp_
     out = io.StringIO()
     _service_env(monkeypatch, tmp_path)
     cmds = _unit_recorder(monkeypatch)
+    # Sonde systemctl simulée inactive (verdict déterministe, cf. atelier).
+    monkeypatch.setattr(
+        actions.subprocess, "run",
+        mock.Mock(return_value=types.SimpleNamespace(
+            returncode=3, stdout="inactive\n", stderr="")))
     Path(actions._UPDATE_UNIT_GABARIT).write_text("[Service]\nExecStart=/nouveau\n", encoding="utf-8")
     Path(actions._UPDATE_UNIT).write_text("[Service]\nExecStart=/ancien\n", encoding="utf-8")
 
@@ -621,7 +635,7 @@ def test_update_service_is_reinstalled_when_the_render_changes(monkeypatch, tmp_
 
     installed = Path(actions._UPDATE_UNIT).read_text(encoding="utf-8")
     assert "/nouveau" in installed and "/ancien" not in installed
-    assert "mis à jour" in out.getvalue()
+    assert "posé et activé" in out.getvalue()
 
 
 def test_services_dry_run_writes_nothing(monkeypatch, tmp_path):

@@ -147,14 +147,46 @@ def test_already_active_identical_is_noop(tmp_path, monkeypatch):
 
 
 def test_unit_present_but_inactive_is_refreshed_and_enabled(tmp_path, monkeypatch):
-    """Unit installée, service inactif, rendu périmé : re-rendu + re-pose
-    (cp + daemon-reload) puis `enable --now` — pas seulement un enable nu."""
+    """Unit installée, service INACTIF (sonde simulée), rendu périmé :
+    re-rendu + re-pose (cp + daemon-reload) puis `enable --now` — pas
+    seulement un enable nu. L'état du service est simulé : sur un hôte sans
+    systemd (runner CI), la sonde réelle rendait « inactif » et le verdict
+    « posé et activé » échouait contre une assertion de la branche active."""
     _patch_env(tmp_path, monkeypatch)
     monkeypatch.setattr(actions, "docker0_gateway", lambda con=None: "172.30.0.1")
     monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(isatty=lambda: True))
     unit = actions._UPDATE_UNIT
     unit.parent.mkdir(parents=True)
     unit.write_text("[Unit]\n")
+    monkeypatch.setattr(
+        actions.subprocess, "run",
+        mock.Mock(return_value=types.SimpleNamespace(
+            returncode=3, stdout="inactive\n", stderr="")))
+    run_shell = mock.Mock(return_value=0)
+    monkeypatch.setattr(actions.utils, "run_shell", run_shell)
+    con = mock.Mock()
+    actions._ensure_update_service(con)
+    calls = run_shell.call_args_list
+    assert len(calls) == 3
+    verbs = [c.args[0][2] if c.args[0][1] == "systemctl" else c.args[0][1]
+             for c in calls if c.args and len(c.args[0]) >= 2 and c.args[0][0] == "sudo"]
+    assert verbs == ["cp", "daemon-reload", "enable"], verbs
+    assert "posé et activé" in _printed(con)
+
+
+def test_unit_present_and_active_is_restarted(tmp_path, monkeypatch):
+    """Miroir du précédent : unit périmée mais service ACTIF (sonde simulée)
+    → re-pose + `restart` (pas un enable --now sur un service déjà lancé)."""
+    _patch_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(actions, "docker0_gateway", lambda con=None: "172.30.0.1")
+    monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(isatty=lambda: True))
+    unit = actions._UPDATE_UNIT
+    unit.parent.mkdir(parents=True)
+    unit.write_text("[Unit]\n")
+    monkeypatch.setattr(
+        actions.subprocess, "run",
+        mock.Mock(return_value=types.SimpleNamespace(
+            returncode=0, stdout="active\n", stderr="")))
     run_shell = mock.Mock(return_value=0)
     monkeypatch.setattr(actions.utils, "run_shell", run_shell)
     con = mock.Mock()
