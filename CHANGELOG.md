@@ -1,3 +1,39 @@
+## [0.36.0] - 23 décembre 2026
+
+### 🏭 Nouvelle commande `hubctl release` — gardes de version du parc (T3, option A)
+- `hubctl release check [--root D] [--all] [--staged] [--strict] [--json]` :
+  lecture seule, un constat par contrôle, 0/1/2 en sortie. C1 source x.y.z
+  stricte ; C2 tête du CHANGELOG = source (position, pas simple présence) ;
+  C3 placeholder refusé ; C4 ordre des en-têtes (informationnel — 22
+  inversions historiques sur le parc —, bloquant avec `--strict`) ; C5
+  dérivés du type par ancres ; C6 badge README (méta : ligne `**POULIDOR**`
+  seulement) ; C7 affichage du méta (appelle le script natif
+  `sync-parc-version.sh --check`) ; C8 gitlinks de sous-modules contenus
+  dans `origin/main` ; C11 périmètre du commit de release avec `--staged`.
+- `hubctl release bump <patch|minor|major|x.y.z>` : gardes C9 (origin/main
+  en avance) et C10 (collision du numéro, CHANGELOG et archive) AVANT toute
+  écriture, puis placeholder EN TÊTE (l'entrée d'abord, le bump ensuite),
+  écrivain natif du type (A `sync_version.py`, B `bump_version.py --set`, C
+  resync natif, D/E/F/G écrits par hubctl), badge README, `git add` exact
+  affiché. Aucun commit, aucun push, aucun tag.
+- `hubctl release pointer <sous-module>[,…]` : sha du sous-module vérifié
+  poussé sur `origin/main` (`cat-file` + `merge-base --is-ancestor`), gitlink
+  posé par `update-index --cacheinfo`, puis bump patch — le pointeur méta
+  devient une commande dans la même session (option B de la conception),
+  rien n'est écrit si un garde tombe.
+- `hubctl release archive` : CHANGELOG.md > 100 Ko → ~50 Ko d'entrées
+  récentes gardées, le reste déplacé sous le titre de
+  `CHANGELOG-ARCHIVE.md`, lien en bas du CHANGELOG ; commit d'archivage à
+  part (C11 le refuse dans un commit de release).
+- Détection des 7 types de dépôts du parc (A `HUB_base`, B gabarit/apps, C
+  `HUBsocle`, D hubctl, E `hub-mcp`, F `HUBCSS`, G méta) dans l'ordre de la
+  conception task-12 §4 ; sortie `--json` pour la CI, `--all` = méta +
+  sous-modules. Préflights des commandes mutantes : dépôt git, branche
+  attachée, source propre. 83 tests dédiés (fixtures de dépôts git sous
+  `/tmp/opencode`, zéro réseau, zéro docker).
+
+---
+
 ## [0.35.7] - 23 décembre 2026
 
 ### ⚡ Intégration continue — suite hermétique à l'environnement git et systemd de l'hôte
