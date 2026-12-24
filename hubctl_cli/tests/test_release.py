@@ -861,6 +861,32 @@ def test_bump_type_d_minor_flux_complet():
         "CHANGELOG.md", "README.md", "VERSION", "hubctl_cli/pyproject.toml"]
 
 
+def test_bump_rattrape_badge_readme_en_retard():
+    """Scénario réel 0.38.0 : le commit de release n'avait pas repris
+    README.md — badge (0.34.0) en retard sur la source (0.35.7). ``release
+    bump`` rattrape le badge à la CIBLE, pas à la source."""
+    root = make_type_d("bump-badge-retard")
+    (root / "README.md").write_text(readme_badge("0.34.0"), encoding="utf-8")
+    git("commit", "-am", "badge en retard (état réel du parc)", cwd=root)
+    rc, _ = release.cmd_bump(root, "patch")
+    assert rc == 0
+    assert "badge/version-0.35.8-blue" in \
+        (root / "README.md").read_text(encoding="utf-8")
+
+
+def test_bump_sans_badge_nechoue_pas():
+    """Badge absent : tolérance (convention HUB_base) — le bump reste vert,
+    ne touche pas README.md et ne le liste pas au git_add."""
+    root = make_type_d("bump-sans-badge")
+    (root / "README.md").write_text("# X\n\nPas de badge.\n", encoding="utf-8")
+    git("commit", "-am", "retire le badge", cwd=root)
+    rc, report = release.cmd_bump(root, "patch")
+    assert rc == 0
+    assert "badge/version" not in \
+        (root / "README.md").read_text(encoding="utf-8")
+    assert "README.md" not in report["git_add"]
+
+
 def test_bump_sort_zero_malgre_le_placeholder_attendu():
     """C3 rouge après bump est le contrat (placeholder à rédiger) — le bump,
     lui, a réussi : rc 0."""
