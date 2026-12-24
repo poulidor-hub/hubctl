@@ -22,7 +22,7 @@
   5 s de délai chacun — le timeout du proxy Hub est de 30 s).
 - Lecture seule : aucune écriture iptables, aucune commande à argument libre (liste
   fixe). Relecture de branche effectuée (passe de correction : repli wireguard par nom,
-  lectures UTF-8 strictes dégradées) — 2138 tests de la suite complète au vert.
+  lectures UTF-8 strictes dégradées) — 2157 tests collectés, 2154 passed (`-m "not docker"`), 0 échec.
 
 ## [0.37.2] - 24 décembre 2026
 
