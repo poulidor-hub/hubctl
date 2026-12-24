@@ -328,10 +328,13 @@ def build_parser() -> argparse.ArgumentParser:
                                      "(défaut : ~/.config/hubctl/atelier_token)")
     atelier_parser.add_argument("--yes", action="store_true", dest="atelier_yes", default=False,
                                 help="Sans confirmation interactive : fermeture (--close-all) "
-                                     "ou montage du groupe atelier")
+                                     "ou montage de la bulle (--groupe)")
     atelier_parser.add_argument("--solo", action="store_true", dest="atelier_solo", default=False,
-                                help="Montage mono-app historique : ne monter QUE l'app demandee, "
-                                     "sans la bulle de dependances (sans --solo : groupe complet)")
+                                help="Historique (no-op depuis 2026-12-24) : le montage mono-app est le defaut")
+    atelier_parser.add_argument("--groupe", action="store_true", dest="atelier_groupe", default=False,
+                                help="Monter la bulle atelier (dependances directes + consommateurs "
+                                     "directs) en plus de l'app : necessaire uniquement pour tester "
+                                     "le M2M inter-apps (sans --groupe : app seule)")
     atelier_parser.add_argument("--ref", default=None, metavar="REF",
                                 help="Branche ou tag a tester avec --maj (defaut: main)")
 
@@ -932,9 +935,9 @@ def _run(args) -> int:
         try:
             rc = action_atelier(console=console, app_slug=args.app, dry_run=global_dry_run,
                                 maj=args.atelier_maj, prod=args.atelier_prod, ref=args.ref,
-                                solo=args.atelier_solo, oui=args.atelier_yes)
-            # Chemin création-groupe : rc du montage (0 ok / 1 échec / 2 refusé).
-            # None (menu, --maj, --prod, --solo) → 0, comportement historique.
+                                solo=args.atelier_solo, groupe=args.atelier_groupe,
+                                oui=args.atelier_yes)
+            # --groupe → rc 0/1/2 ; None (défaut solo, menu, --maj, --prod) → 0.
             return rc if isinstance(rc, int) else 0
         except Exception as e:
             print(f"❌ atelier a echoue : {e}")

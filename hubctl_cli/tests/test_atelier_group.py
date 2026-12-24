@@ -373,11 +373,12 @@ def test_action_atelier_group_path_returns_capacity_rc(bubble_apps, monkeypatch)
 
 def test_dispatch_atelier_propagates_group_refusal_rc(monkeypatch):
     """Le dispatch `atelier` remonte le rc d'action_atelier tel quel (2 = refus
-    montage groupe) ; None (chemins menu/--maj/--prod/--solo) → 0."""
+    montage bulle) — le rc bulle ne se propage plus qu'avec ``--groupe`` ;
+    None (défaut solo, menu, --maj, --prod) → 0."""
     import hubctl_cli.__main__ as m
     monkeypatch.setattr(m, "_resolve_mode", lambda args: "dev")
     monkeypatch.setattr(m, "action_atelier", lambda **kwargs: 2)
-    assert m.main(["atelier", "shop"]) == 2
+    assert m.main(["atelier", "shop", "--groupe"]) == 2
 
 
 def test_dispatch_atelier_none_rc_stays_zero(monkeypatch):
