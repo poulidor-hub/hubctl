@@ -1235,3 +1235,32 @@ def test_repair_guard_is_per_state_dir(tmp_path, monkeypatch):
         # main : relâchés sans attendre, ils débordaient sur le fichier de
         # tests suivant et croisaient son mock global de ``subprocess.Popen``
         _join_repair_worker()
+
+
+def test_http_interfaces_contract(tmp_path):
+    """GET /interfaces + bon token → 200, service ok ; sans token 401 ;
+    token invalide 403 ; POST et PUT 405 (route GET-only)."""
+    with _running_server(tmp_path) as srv:
+        port = srv["port"]
+        code, body = _request(port, "GET", "/interfaces")
+        assert code == 200
+        assert {"service", "timestamp", "interfaces", "prefixes"} <= set(body)
+        assert set(body) <= {"service", "timestamp", "interfaces", "prefixes", "errors"}
+        assert _request(port, "GET", "/interfaces", token=None)[0] == 401
+        assert _request(port, "GET", "/interfaces", token="wrong")[0] == 403
+        assert _request(port, "POST", "/interfaces")[0] == 405
+        assert _request(port, "PUT", "/interfaces")[0] == 405
+
+
+def test_http_host_state_contract(tmp_path):
+    """GET /host-state + bon token → 200, service ok ; sans token 401 ;
+    POST et PUT 405 (route GET-only)."""
+    with _running_server(tmp_path) as srv:
+        port = srv["port"]
+        code, body = _request(port, "GET", "/host-state")
+        assert code == 200
+        assert {"service", "timestamp", "units", "ufw", "facts"} <= set(body)
+        assert set(body["units"]) == {"hub-vpn-firewall", "ufw"}
+        assert _request(port, "GET", "/host-state", token=None)[0] == 401
+        assert _request(port, "POST", "/host-state")[0] == 405
+        assert _request(port, "PUT", "/host-state")[0] == 405
