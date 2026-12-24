@@ -38,13 +38,13 @@ def test_read_interfaces_kinds_and_counters(tmp_path):
     net = tmp_path / "net"
     _iface(net, "lo", rx=10, tx=20)
     _iface(net, "enp6s0", device=True, rx=100, tx=200)
-    _iface(net, "br-563c0395cdcb", kind_dir="bridge")
+    _iface(net, "br-doc0a1b2c3d", kind_dir="bridge")
     _iface(net, "veth41028a5")
     _iface(net, "wg0", kind_dir="wireguard")
     got = {i["name"]: i for i in ni.read_interfaces(net)}
     assert got["lo"]["kind"] == "loopback"
     assert got["enp6s0"]["kind"] == "physical"
-    assert got["br-563c0395cdcb"]["kind"] == "bridge"
+    assert got["br-doc0a1b2c3d"]["kind"] == "bridge"
     assert got["veth41028a5"]["kind"] == "veth"
     assert got["wg0"]["kind"] == "wireguard"
     assert (got["enp6s0"]["rx_bytes"], got["enp6s0"]["tx_bytes"]) == (100, 200)
@@ -69,7 +69,7 @@ ROUTE_FILE = (
     "enp6s0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n"
     "enp6s0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
     "wg0\t0000080A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
-    "br-563c0395cdcb\t0004320A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
+    "br-doc0a1b2c3d\t0200C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
     "docker0\t000011AC\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
 )
 
@@ -80,7 +80,7 @@ def test_parse_proc_net_route_connected_prefixes():
     assert got == {
         "enp6s0": ["192.168.1.0/24"],
         "wg0": ["10.8.0.0/24"],
-        "br-563c0395cdcb": ["10.50.4.0/24"],
+        "br-doc0a1b2c3d": ["192.0.2.0/24"],
         "docker0": ["172.17.0.0/24"],
     }
 
@@ -88,14 +88,14 @@ def test_parse_proc_net_route_connected_prefixes():
 def test_collect_interfaces_only_physical_prefixes(tmp_path):
     net = tmp_path / "net"
     _iface(net, "enp6s0", device=True, rx=1, tx=2)
-    _iface(net, "br-563c0395cdcb", kind_dir="bridge")
+    _iface(net, "br-doc0a1b2c3d", kind_dir="bridge")
     _iface(net, "wg0", kind_dir="wireguard")
     route = tmp_path / "route"
     route.write_text(ROUTE_FILE)
     out = ni.collect_interfaces(net, route)
     assert out["service"] == "ok"
     assert out["prefixes"] == {"enp6s0": ["192.168.1.0/24"]}
-    assert [i["name"] for i in out["interfaces"]] == ["br-563c0395cdcb", "enp6s0", "wg0"]
+    assert [i["name"] for i in out["interfaces"]] == ["br-doc0a1b2c3d", "enp6s0", "wg0"]
 
 
 def test_read_interfaces_wg_name_fallback(tmp_path):
