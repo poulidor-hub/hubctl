@@ -3540,7 +3540,9 @@ def action_update(console=None, targets: list[str] | None = None, *,
 
 
 def action_update_all(console=None, *, dry_run: bool = False) -> None:
-    """(menu) Met à jour le Hub et toutes les apps actives : git pull + rebuild."""
+    """(menu) Met à jour le Hub puis toutes les apps gérées — délégation à
+    :func:`action_update` avec le joker ``*`` : un seul chemin de code, le
+    moteur de jobs (l'ancien chemin local git pull + rebuild est retiré)."""
     action_update(console, ["*"], dry_run=dry_run)
 
 
