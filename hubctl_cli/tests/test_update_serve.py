@@ -1250,3 +1250,17 @@ def test_http_interfaces_contract(tmp_path):
         assert _request(port, "GET", "/interfaces", token="wrong")[0] == 403
         assert _request(port, "POST", "/interfaces")[0] == 405
         assert _request(port, "PUT", "/interfaces")[0] == 405
+
+
+def test_http_host_state_contract(tmp_path):
+    """GET /host-state + bon token → 200, service ok ; sans token 401 ;
+    POST et PUT 405 (route GET-only)."""
+    with _running_server(tmp_path) as srv:
+        port = srv["port"]
+        code, body = _request(port, "GET", "/host-state")
+        assert code == 200
+        assert {"service", "timestamp", "units", "ufw", "facts"} <= set(body)
+        assert set(body["units"]) == {"hub-vpn-firewall", "ufw"}
+        assert _request(port, "GET", "/host-state", token=None)[0] == 401
+        assert _request(port, "POST", "/host-state")[0] == 405
+        assert _request(port, "PUT", "/host-state")[0] == 405

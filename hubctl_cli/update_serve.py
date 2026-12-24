@@ -92,6 +92,9 @@ Serveur HTTP (contrat, spec §4.1) :
 - GET /interfaces → :func:`hubctl_cli.net_interfaces.collect_interfaces`
   (compteurs et préfixes réseau de l'hôte pour les vues Connexions et
   pare-feu du Hub — même auth token que les routes /update, PAS publique) ;
+- GET /host-state → :func:`hubctl_cli.host_state.collect_host_state`
+  (unités systemd du parc, état ufw, faits noyau — vue pare-feu du Hub,
+  même auth token, PAS publique) ;
 - Endpoints ``/repair/*`` (auto-réparation phase 1, plan Task 4) :
   GET /repair/status (état du dernier cycle relu du DISQUE — 404
   ``{"state": "idle"}`` si jamais de cycle), POST /repair/run (cycle
@@ -134,7 +137,7 @@ from hubctl_cli import engine_git, engine_host, engine_journal, engine_tx
 from hubctl_cli import engine_identity, engine_proc
 from hubctl_cli import hub_state
 from hubctl_cli import __version__ as _HUBCTL_VERSION
-from hubctl_cli import net_interfaces, park_checks, stats
+from hubctl_cli import host_state, net_interfaces, park_checks, stats
 from hubctl_cli.engine_git import code_fingerprint
 
 logger = logging.getLogger(__name__)
@@ -1680,6 +1683,11 @@ class UpdateHandler(BaseHTTPRequestHandler):
                 # pare-feu du Hub) : même protection token que /stats.
                 return self._send_json(
                     200, net_interfaces.collect_interfaces())
+            if route == "/host-state":
+                # État de l'hôte pour la vue pare-feu du Hub (unités, ufw,
+                # faits noyau) : même protection token que /stats.
+                return self._send_json(
+                    200, host_state.collect_host_state())
             if route == "/update/status":
                 status = collect_update_status(self.server.parc_root,
                                                force=self._refresh())
@@ -1775,7 +1783,7 @@ class UpdateHandler(BaseHTTPRequestHandler):
             if route == "/source":
                 return self._send_json(405, {"erreur": "méthode interdite : PUT requis"})
             if route in ("/update/app-status", "/update/status", "/update/job", "/stats",
-                         "/interfaces", "/repair/status"):
+                         "/interfaces", "/host-state", "/repair/status"):
                 return self._send_json(405, {"erreur": "méthode interdite : GET requis"})
             if route == "/jobs" or route.startswith("/jobs/"):
                 return self._send_json(405, {"erreur": "méthode interdite : GET requis"})
@@ -1804,7 +1812,7 @@ class UpdateHandler(BaseHTTPRequestHandler):
                 return self._send_json(
                     405, {"erreur": "méthode interdite : GET ou POST requis"})
             if route in ("/update/app-status", "/update/status", "/update/job", "/stats",
-                         "/interfaces", "/repair/status"):
+                         "/interfaces", "/host-state", "/repair/status"):
                 return self._send_json(405, {"erreur": "méthode interdite : GET requis"})
             if route in ("/update/run", "/repair/run", "/repair/apply"):
                 return self._send_json(405, {"erreur": "méthode interdite : POST requis"})
