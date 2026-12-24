@@ -1,3 +1,13 @@
+## [0.38.1] - 24 décembre 2026
+
+### ⚡ Release hygiene : badge README suivi par `release bump`, fixture de route anonymisée
+
+- `release bump` met désormais à jour le badge de version du README et `release check` le contrôle — il restait à la version précédente lors de la 0.38.0 (rattrapage).
+- CHANGELOG 0.38.0 : le chiffre de tests annoncé (2138) corrigé en 2157 collectés / 2154 passed.
+- Fixture de routes du test d'interfaces : sous-réseau et identifiant de bridge remplacés par des plages de documentation (RFC 5737) — aucune topologie réelle dans les tests.
+
+---
+
 ## [0.38.0] - 24 décembre 2026
 
 ### ⚡ Agent hôte : deux routes admin de lecture pour le Hub — vues Connexions et Firewall
