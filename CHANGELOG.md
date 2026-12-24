@@ -1,3 +1,16 @@
+## [0.39.1] - 24 décembre 2026
+
+### ⚡ Atelier : finitions post-merge (revue finale)
+- Warning M2M du montage solo : seuls les **contacts réels** (apps installées)
+  sont listés — un slug déclaré sans dossier installé (fantôme) n'y figure plus
+  et n'inflate plus le compteur.
+- `--groupe` combiné à `--maj`/`--prod` : avertissement explicite
+  (« --groupe ignoré — le routage groupe ne concerne que la création d'atelier »)
+  au lieu d'un silence trompeur ; routage inchangé.
+- Tests : le refus de slug ambigu asserte désormais le message d'ambiguïté ;
+  docstrings de tests à jour (défaut solo, `--groupe` opt-in).
+- README `hubctl_cli` : commande `--groupe` et règles de routage documentées.
+
 ## [0.39.0] - 24 décembre 2026
 
 ### ⚡ Atelier : app seule par défaut — la bulle devient opt-in (`--groupe`)
