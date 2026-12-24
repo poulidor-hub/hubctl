@@ -1,3 +1,34 @@
+## [0.39.0] - 24 décembre 2026
+
+### ⚡ Atelier : app seule par défaut — la bulle devient opt-in (`--groupe`)
+
+- **Inversion de défaut** : `./hubctl atelier X` (atelier inexistant) monte désormais
+  **l'app seule** — le montage mono-app historique. L'ancien défaut (la bulle des
+  contacts directs : déps + consommateurs) devient **opt-in** via
+  `./hubctl atelier X --groupe`. Le comportement du chemin bulle est inchangé :
+  récapitulatif + confirmation O/N, garde de capacité, échec en série avec rollback,
+  manifeste `APPS/.workshop-groups.json`.
+- **Codes retour inchangés** : chemin `--groupe` → `0` monté / annulé / dry-run, `1`
+  échec (rollback partiel), `2` refusé (capacité insuffisante ou confirmation hors TTY
+  sans `--yes`) ; tous les autres chemins (défaut solo, menu, `--maj`, `--prod`)
+  gardent le comportement historique (exit 0). La création solo fonctionne hors TTY
+  sans confirmation, comme avant.
+- **Compat scripts** : `--solo` reste accepté mais est **no-op** (identique au défaut,
+  daté du 24/12/2026) ; `--solo` et `--groupe` sont mutuellement exclusifs (erreur
+  explicite).
+- **Avertissement M2M non bloquant** (`_warn_solo_m2m`) : à la création solo, si l'app
+  déclare des contacts M2M (déps + consommateurs directs lus dans les `depends.yaml`),
+  un avertissement signale que l'atelier solo ne pourra pas les joindre (isolation
+  M2M AN-2) et suggère `--groupe` — la création se fait quand même (lecture disque
+  best-effort, jamais bloquante).
+- **Résolution par slug étendue** : l'argument de `atelier` (dossier `APPS/` **ou**
+  slug prod) est résolu sur les **deux** chemins de création (défaut solo **et**
+  `--groupe`) ; `--maj`/`--prod` restent dossier-exact.
+- Tests : le dispatch CLI est asserté sur le passage du nouveau kwarg `groupe`
+  (`call_args.kwargs["groupe"]`).
+
+---
+
 ## [0.38.1] - 24 décembre 2026
 
 ### ⚡ Release hygiene : badge README suivi par `release bump`, fixture de route anonymisée
