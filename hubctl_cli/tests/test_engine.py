@@ -243,7 +243,8 @@ def test_run_job_dispatches_app_update(tmp_path, monkeypatch):
     assert [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]] == [
         ["docker", "compose", "-p", "monapp", "images", "--format", "json"],
         ["docker", "compose", "-p", "monapp", "build"],
-        ["docker", "compose", "-p", "monapp", "config"],
+        ["docker", "compose", "-p", "monapp", "config",
+         "--no-interpolate", "--no-env-resolution"],
         ["docker", "compose", "-p", "monapp", "stop"],
         ["docker", "compose", "-p", "monapp", "up", "-d"]]
 
@@ -308,7 +309,8 @@ def test_run_job_dispatches_app_install(tmp_path, monkeypatch):
     assert (fx.app_dir / "VERSION").read_text().strip() == "4.11.0"
     assert [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]] == [
         ["docker", "compose", "-p", "monapp", "build"],
-        ["docker", "compose", "-p", "monapp", "config"],
+        ["docker", "compose", "-p", "monapp", "config",
+         "--no-interpolate", "--no-env-resolution"],
         ["docker", "compose", "-p", "monapp", "up", "-d"],
         ["docker", "compose", "-p", "monapp", "restart", "api"],
         ["docker", "compose", "-p", "monapp", "restart", "frontend"]]

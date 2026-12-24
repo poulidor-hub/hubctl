@@ -541,6 +541,80 @@ def test_compose_images_is_authoritative_over_declared_image(tmp_path):
     assert images["api"] == "monapp-api:latest"
 
 
+def test_resolved_compose_config_stdout_never_reaches_images_log(
+        tmp_path, monkeypatch):
+    """``docker compose config`` rend le compose APRÈS résolution des
+    variables — les secrets du ``.env`` de l'app y figurent en clair : ce
+    stdout ne doit JAMAIS atteindre ``logs/images.log`` (servi par
+    ``GET /jobs/<id>/log``). 0.37.1 lançait ``config`` sans ``stdout_path`` :
+    tout le stdout partait dans le journal. Preuve par un vrai
+    ``engine_proc.run`` avec un binaire ``docker`` factice sur PATH : la
+    valeur secrète revient bien par le canal privé (capture), pas par le
+    journal ; les options bloquant l'interpolation/résolution sont passées à
+    la commande (la résolution des secrets reste locale)."""
+    fx = helpers.make_app_parc(tmp_path)
+    secret = "mot-de-passe-app-tres-secret-42"
+    _set_env(fx, {"POSTGRES_PASSWORD": secret})
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "docker"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "echo 'services:'\n"
+        "echo '  api:'\n"
+        "echo '    image: monapp-api:latest'\n"
+        "echo '    environment:'\n"
+        f"echo '      POSTGRES_PASSWORD: {secret}'\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    calls: list[list[str]] = []
+
+    def run_spy(cmd, **kw):
+        calls.append(list(cmd))
+        return proc.run(cmd, **kw)
+
+    resolved = txmod._resolved_compose_text(tx, run_spy, fx.app_dir)
+    assert resolved is not None and secret in resolved   # canal privé : la capture
+    cmd = calls[0]
+    assert cmd[:2] == ["docker", "compose"]
+    assert "--no-interpolate" in cmd and "--no-env-resolution" in cmd
+    log_path = tx.log("images")
+    assert log_path.is_file()
+    assert secret not in log_path.read_text(encoding="utf-8")
+
+
+def test_app_build_images_expands_image_vars_from_final_env(tmp_path):
+    """``config`` est lancé sans interpolation (les secrets ne sont jamais
+    résolus côté Docker) : l'expansion des ``image:`` reste LOCALE —
+    ``.env`` final du work space, ``_expand_compose_vars`` — sinon la
+    bascule attendrait des littéraux ``${…}`` (refus daemon « invalid
+    reference format », fausse négative du contrôle d'images)."""
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "docker-compose.yml").write_text(
+        "services:\n"
+        "  api:\n"
+        "    build:\n"
+        "      context: .\n"
+        "    image: ${APP_SLUG}-api:${APP_VERSION:-latest}\n")
+    (work / ".env").write_text("APP_SLUG=monapp\n")
+    fx = helpers.make_app_parc(tmp_path)
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}))
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kw):
+        calls.append(list(cmd))
+        return proc.CmdResult(
+            returncode=0, timed_out=False, duration=0.0,
+            stdout="services:\n"
+                   "  api:\n"
+                   "    image: ${APP_SLUG}-api:${APP_VERSION:-latest}\n")
+
+    assert txmod._app_build_images(tx, fake_run, work) == ["monapp-api:latest"]
+    assert "--no-interpolate" in calls[0] and "--no-env-resolution" in calls[0]
+
+
 def test_compose_images_follows_the_identity_project(tmp_path):
     """Dossier ≠ slug : les conteneurs portent le slug (``container_name:`` du
     template), les images le projet compose du dossier — le service se
@@ -1431,7 +1505,8 @@ def test_app_prepare_plan_shape_and_step_order(tmp_path):
     assert [c for c, _kw in compose] == [
         ["docker", "compose", "-p", "monapp", "images", "--format", "json"],
         ["docker", "compose", "-p", "monapp", "build"],
-        ["docker", "compose", "-p", "monapp", "config"]]
+        ["docker", "compose", "-p", "monapp", "config",
+         "--no-interpolate", "--no-env-resolution"]]
     assert all(kw["cwd"] == work_app for _c, kw in compose)
     assert not [(c, kw) for c, kw in runner.calls
                 if c[0] == "docker" and kw.get("cwd")

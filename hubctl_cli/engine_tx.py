@@ -74,6 +74,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -1416,50 +1417,70 @@ def _app_socle_sha(tx: AppTx, run: Callable[..., engine_proc.CmdResult],
 def _app_build_images(tx: AppTx, run: Callable[..., engine_proc.CmdResult],
                       target_app: Path) -> list[str]:
     """Tags qu'attendra le ``up -d`` vivant pour chaque service construit du
-    compose cible : l'``image:`` RÉSOLUE par compose lui-même (``docker
-    compose config`` dans le work space — le même moteur que le build expand
-    ``${APP_SLUG:-…}`` et les autres variables depuis le ``.env`` final ;
-    les composes d'apps récents déclarent ``image:`` avec variables, et les
+    compose cible : l'``image:`` du compose, dont les variables sont
+    EXPANDÉES LOCALEMENT (``_expand_compose_vars`` depuis le ``.env`` final
+    du work space — ``${APP_SLUG:-…}`` et les autres variables ; les
+    composes d'apps récents déclarent ``image:`` avec variables, et les
     littéraux passés à ``docker image inspect`` rendaient un refus daemon
     « invalid reference format » — fausse négative du contrôle, constat
     une app du parc au compose à variables du 13/12/2026), sinon
     ``<projet>-<service>:latest`` (convention
-    du parc : les composes n'en déclarent pas). ``compose config``
-    indisponible ou sortie sans ``image:`` : repli sur l'expansion locale
-    ``${VAR}`` / ``${VAR:-défaut}`` depuis le ``.env`` final du work space,
-    puis sur la valeur brute — jamais une invention."""
+    du parc : les composes n'en déclarent pas). Le rendu par compose
+    (:func:`_resolved_compose_text`) est sans interpolation : la résolution
+    des valeurs reste locale, jamais côté Docker. Image illisible malgré
+    tout : valeur brute — jamais une invention."""
     compose_text = _read_or_empty(target_app / _APP_COMPOSE)
     services = build_services(compose_text)
     if not services:
         return []
+    final_env = _final_env_values(target_app)
     resolved = _resolved_compose_text(tx, run, target_app)
-    declared_raw = service_images(compose_text)
-    if resolved is not None:
-        declared = service_images(resolved)
-    else:
-        try:
-            final_env = env_manager.read_env(target_app / ".env")
-        except (OSError, ValueError):
-            final_env = {}
-        declared = {service: _expand_compose_vars(image, final_env)
-                    for service, image in declared_raw.items()}
+    declared_raw = service_images(resolved) if resolved is not None \
+        else service_images(compose_text)
+    declared = {service: _expand_compose_vars(image, final_env)
+                for service, image in declared_raw.items()}
     return [declared.get(service) or image_name(tx.project, service)
             for service in services]
 
 
+def _final_env_values(work_app: Path) -> dict[str, str]:
+    """Valeurs du ``.env`` FINAL du work space (l'expansion locale des
+    ``image:``) ; ``{}`` si le fichier est illisible — le repli est
+    best-effort, jamais une interpolation inventée."""
+    try:
+        return env_manager.read_env(work_app / ".env")
+    except (OSError, ValueError):
+        return {}
+
+
 def _resolved_compose_text(tx: AppTx, run: Callable[..., engine_proc.CmdResult],
                            work_app: Path) -> str | None:
-    """Compose du work space RÉSOLU par compose lui-même (``docker compose
+    """Compose du work space RENDU par compose lui-même (``docker compose
     -p <projet> config`` — lecture pure, ``.env`` du work space lu, jamais
-    le vivant) ; ``None`` si la commande échoue : le repli (expansion
-    locale) prend le relais, l'échec n'est jamais silencieux — il est
+    le vivant), SANS résolution des valeurs : ``--no-interpolate`` et
+    ``--no-env-resolution`` gardent les variables littérales — la résolution
+    des secrets (mots de passe, clés du ``.env`` de l'app) reste LOCALE
+    (:func:`_expand_compose_vars`), jamais côté Docker, sinon tout le
+    ``.env`` atterrirait rendu dans la sortie. Ce stdout ne passe JAMAIS par
+    le journal (``stdout_path`` privé : ``logs/images.log``, servi par
+    ``GET /jobs/<id>/log``, ne reçoit que stderr) — avant, le compose résolu
+    y était journalisé en clair. ``None`` si la commande échoue (flags
+    absents d'un vieux compose compris) : le repli (expansion locale sur le
+    compose brut) prend le relais, l'échec n'est jamais silencieux — il est
     journalisé dans ``logs/images.log``."""
-    result = run(["docker", "compose", "-p", tx.project, "config"],
-                 cwd=work_app, log_path=tx.log("images"),
-                 timeout=_DOCKER_READ_TIMEOUT)
-    if result.returncode != 0 or result.timed_out:
-        return None
-    return result.stdout
+    fd, raw_path = tempfile.mkstemp(prefix="hubctl-compose-config-")
+    os.close(fd)                                     # créé 0600 par mkstemp
+    try:
+        result = run(["docker", "compose", "-p", tx.project, "config",
+                      "--no-interpolate", "--no-env-resolution"],
+                     cwd=work_app, log_path=tx.log("images"),
+                     stdout_path=Path(raw_path), capture=True,
+                     timeout=_DOCKER_READ_TIMEOUT)
+        if result.returncode != 0 or result.timed_out:
+            return None
+        return result.stdout
+    finally:
+        Path(raw_path).unlink(missing_ok=True)
 
 
 _COMPOSE_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
