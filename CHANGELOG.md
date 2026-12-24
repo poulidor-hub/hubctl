@@ -1,3 +1,14 @@
+## [0.39.2] - 24 décembre 2026
+
+### ⚡ Release : badge README aligné sur la version
+- Le badge de version du README restait à 0.38.1 après les bumps 0.39.0/0.39.1
+  (fichier non synchronisé par les bumps manuels — détecté par
+  `hubctl release check` au pré-vol de publication publique, contrôle
+  `release.badge`). Aligné sur 0.39.2 ; les prochains `hubctl release bump`
+  mettent désormais ce badge à jour d'eux-mêmes.
+
+---
+
 ## [0.39.1] - 24 décembre 2026
 
 ### ⚡ Atelier : finitions post-merge (revue finale)
