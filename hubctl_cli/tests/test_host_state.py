@@ -71,6 +71,26 @@ def test_host_facts(tmp_path):
     assert got["kernel"]
 
 
+def test_collect_host_state_undecodable_ufw(tmp_path):
+    bad = tmp_path / "ufw.conf"
+    bad.write_bytes(b"ENABLED=yes\n\xff\xfe\n")   # octets non UTF-8 (édition à la main)
+    out = hs.collect_host_state(ufw_conf=bad, ufw_defaults=tmp_path / "defaults",
+                                ip_forward_file=tmp_path / "ipf", runner=_runner({}))
+    assert out["service"] == "degraded"
+    assert "ufw" in out["errors"]
+    assert out["ufw"]["enabled"] is None
+
+
+def test_collect_host_state_iptables_missing(tmp_path):
+    conf = tmp_path / "ufw.conf"; conf.write_text("ENABLED=no\n")
+    dfl = tmp_path / "defaults"; dfl.write_text('DEFAULT_INPUT_POLICY="DROP"\n')
+    ipf = tmp_path / "ipf"; ipf.write_text("1\n")
+    out = hs.collect_host_state(ufw_conf=conf, ufw_defaults=dfl,
+                                ip_forward_file=ipf, runner=_runner({}))
+    assert out["facts"]["iptables_version"] is None
+    assert "facts" in out["errors"] and out["service"] == "degraded"
+
+
 def test_collect_host_state_ufw_absent(tmp_path):
     out = hs.collect_host_state(ufw_conf=tmp_path / "a", ufw_defaults=tmp_path / "b",
                                 ip_forward_file=tmp_path / "c", runner=_runner({}))

@@ -34,10 +34,11 @@ def _utcnow_iso() -> str:
 
 
 def read_text(path: Path) -> Optional[str]:
-    """Contenu d'un fichier hôte ; None si absent ou illisible."""
+    """Contenu d'un fichier hôte ; None si absent, illisible ou non UTF-8
+    (un octet invalide n'est pas une politique lisible : section dégradée)."""
     try:
         return path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 
@@ -160,6 +161,8 @@ def collect_host_state(ufw_conf: Path = Path("/etc/ufw/ufw.conf"),
         facts = host_facts(ip_forward_file=ip_forward_file, runner=runner)
     except Exception as exc:  # noqa: BLE001
         errors.setdefault("facts", str(exc))
+    if facts.get("iptables_version") is None:
+        errors.setdefault("facts", "iptables --version indisponible")
 
     out: dict = {
         "service": "degraded" if errors else "ok",

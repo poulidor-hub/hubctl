@@ -98,6 +98,24 @@ def test_collect_interfaces_only_physical_prefixes(tmp_path):
     assert [i["name"] for i in out["interfaces"]] == ["br-563c0395cdcb", "enp6s0", "wg0"]
 
 
+def test_read_interfaces_wg_name_fallback(tmp_path):
+    net = tmp_path / "net"
+    _iface(net, "wg1")                      # pas de dossier sysfs « wireguard »
+    [got] = ni.read_interfaces(net)
+    assert got["kind"] == "wireguard"
+
+
+def test_collect_interfaces_undecodable_route_file(tmp_path):
+    net = tmp_path / "net"
+    _iface(net, "enp6s0", device=True)
+    route = tmp_path / "route"
+    route.write_bytes(b"\xff\xfe junk\n")   # octets non UTF-8 (nom d'interface exotique)
+    out = ni.collect_interfaces(net, route)
+    assert out["service"] == "degraded"
+    assert "prefixes" in out["errors"]
+    assert out["prefixes"] == {}
+
+
 def test_collect_interfaces_degraded_without_route_file(tmp_path):
     net = tmp_path / "net"
     _iface(net, "enp6s0", device=True)
