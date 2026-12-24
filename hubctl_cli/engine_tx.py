@@ -361,6 +361,23 @@ def service_container_name(compose_text: str, service: str) -> str:
     return ""
 
 
+def _is_app_pg_container_name(name: str, slug: str) -> bool:
+    """Vrai si ``container_name`` suit la convention du template pour la base
+    d'une app : ``<slug>-postgres`` (slug connu du ``.env``), ou la variable
+    compose ``APP_SLUG`` suffixée ``-postgres`` — ``${APP_SLUG}-postgres``
+    (accolades, défaut facultatif) ou ``$APP_SLUG-postgres`` (sans accolades).
+    La convention du COMPOSE suffit : la reconnaissance ne dépend pas de la
+    présence de ``APP_SLUG`` dans le ``.env`` (0.37.1 : le test était enfermé
+    dans ``if slug:``, repli silencieux au premier service postgres)."""
+    if not name.endswith("-postgres"):
+        return False
+    if slug and name == f"{slug}-postgres":
+        return True
+    if name.startswith("${"):
+        return "APP_SLUG" in name.split("}", 1)[0]
+    return name == "$APP_SLUG-postgres"
+
+
 def db_target(tx: HubTx) -> tuple[str, str, str]:
     """(conteneur, utilisateur, base) lus dans le ``.env`` vivant : le
     conteneur du Hub est ``hub-db``, ``POSTGRES_USER`` (défaut ``hubadmin``)
@@ -424,7 +441,9 @@ class AppTx(BaseTx):
         services à image postgres (app enveloppant un outil externe avec sa
         propre base) : la base de l'app est le service qui
         suit la convention du template — ``container_name:
-        ${APP_SLUG}-postgres`` ; sans cette convention, premier service à
+        ${APP_SLUG}-postgres`` ou ``$APP_SLUG-postgres``, reconnaissance
+        indépendante de la présence de ``APP_SLUG`` dans le ``.env`` ;
+        sans cette convention, premier service à
         image postgres dans l'ordre du fichier (comportement historique)."""
         compose_path = self.app_dir / _APP_COMPOSE
         text = _read_or_empty(compose_path)
@@ -437,13 +456,10 @@ class AppTx(BaseTx):
                 remedy="le docker-compose.yml de l'app doit porter la base "
                        "dans un service `image: postgres…`")
         slug = self.env.get("APP_SLUG", "").strip()
-        if slug:
-            for service in pg_services:
-                name = service_container_name(text, service)
-                if name == f"{slug}-postgres" or (
-                        name.startswith("${") and "APP_SLUG" in
-                        name.split("}")[0] and name.endswith("-postgres")):
-                    return service
+        for service in pg_services:
+            if _is_app_pg_container_name(service_container_name(text, service),
+                                         slug):
+                return service
         return pg_services[0]
 
     def db_target(self, *, secrets: tuple[str, ...] = ()) -> tuple[str, str, str]:

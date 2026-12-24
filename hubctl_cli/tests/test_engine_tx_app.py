@@ -311,6 +311,57 @@ def test_apptx_pg_service_first_postgres_without_convention(tmp_path):
     assert tx.pg_service == "base_outil"
 
 
+def test_apptx_pg_service_convention_without_app_slug_in_env(tmp_path):
+    """Compose multi-postgres SANS ``APP_SLUG`` dans le ``.env`` (variable
+    pas encore écrite, .env minimal) : la convention du compose —
+    ``container_name: ${APP_SLUG}-postgres`` — suffit à désigner la base de
+    l'app. 0.37.1 enfermait le test de convention dans ``if slug:`` : sans
+    la variable, repli silencieux au PREMIER service postgres — le dump du
+    point de restauration partait sur la base de l'outil, exactement le cas
+    que la version visait."""
+    fx = helpers.make_app_parc(tmp_path)
+    _set_env(fx, {"APP_SLUG": None})             # .env sans APP_SLUG
+    (fx.app_dir / "docker-compose.yml").write_text(
+        "services:\n"
+        "  outil-db:\n"
+        "    image: postgres:15-alpine\n"
+        "    container_name: outil-postgres\n"
+        "  postgres:\n"
+        "    image: postgres:15-alpine\n"
+        "    container_name: ${APP_SLUG}-postgres\n"
+        "  api:\n"
+        "    build:\n"
+        "      context: .\n",
+        encoding="utf-8")
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}))
+    assert tx.pg_service == "postgres"
+
+
+@pytest.mark.parametrize("container_name", [
+    "${APP_SLUG}-postgres",                      # accolades, sans défaut
+    "${APP_SLUG:-monapp}-postgres",              # accolades, avec défaut
+    "$APP_SLUG-postgres",                        # sans accolades (non reconnu en 0.37.1)
+])
+def test_apptx_pg_service_recognizes_every_convention_writings(tmp_path,
+                                                               container_name):
+    """Les trois écritures de la convention ``container_name`` du template
+    (variable ``APP_SLUG``, accolades facultatives, défaut facultatif)
+    désignent la base de l'app, avec le ``APP_SLUG`` du ``.env`` —
+    ``$APP_SLUG-postgres`` n'était pas reconnu en 0.37.1."""
+    fx = helpers.make_app_parc(tmp_path)
+    (fx.app_dir / "docker-compose.yml").write_text(
+        "services:\n"
+        "  outil-db:\n"
+        "    image: postgres:15-alpine\n"
+        "    container_name: outil-postgres\n"
+        "  postgres:\n"
+        "    image: postgres:15-alpine\n"
+        f"    container_name: {container_name}\n",
+        encoding="utf-8")
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}))
+    assert tx.pg_service == "postgres"
+
+
 def test_apptx_db_target_resolves_container_by_labels(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
     runner = helpers.HybridRunner(stdout={"docker": "nom-reel-postgres\n"})
