@@ -994,7 +994,7 @@ def undo_rollback_tags(journal_root: Path, job_id: str, *,
     if not project or not images:
         return []
     job_dir = engine_journal.job_dir(journal_root, job_id)
-    (job_dir / "logs").mkdir(parents=True, exist_ok=True)
+    (job_dir / "logs").mkdir(parents=True, exist_ok=True, mode=0o700)
     log = job_dir / "logs" / "restore_images.log"
     for service, tag in images:
         rollback = image_name(project, service, tag)
@@ -1966,7 +1966,7 @@ def create_restore_point(tx: HubTx) -> dict:
     log = tx.log("restore_point")
     secrets = _pat_secrets(tx)
     restore = tx.job_dir / "restore"
-    restore.mkdir(parents=True, exist_ok=True)
+    restore.mkdir(parents=True, exist_ok=True, mode=0o700)
     project = tx.project
     # rien ne se re-marque ici : les étiquettes de retour arrière ont été
     # posées AVANT le build de la préparation, sur l'image alors en service
@@ -2767,7 +2767,7 @@ def create_restore_point_app(tx: AppTx) -> dict:
     # lancent ``engine_git`` (règle 6)
     run = _with_secrets(tx.run, secrets)
     restore = tx.job_dir / "restore"
-    restore.mkdir(parents=True, exist_ok=True)
+    restore.mkdir(parents=True, exist_ok=True, mode=0o700)
     project = tx.project
     container, user, db = tx.db_target(secrets=secrets)
     if not user or not db:

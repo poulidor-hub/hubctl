@@ -2117,6 +2117,21 @@ def test_app_restore_point_dump_is_private_0600(tmp_path, monkeypatch):
     assert os.stat(dump_path).st_mode & 0o777 == 0o600
 
 
+def test_app_restore_point_restore_dir_is_private_0700(tmp_path):
+    """Le dossier ``restore/`` (dump + ``.env`` copié + manifeste) naît 0700
+    : ni traversée ni listing par les autres utilisateurs locaux pendant le
+    ``pg_dump``. Avant, il naissait 0755 — le dump y restait listable même
+    privé."""
+    fx = helpers.make_app_parc(tmp_path)
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    old_umask = os.umask(0o022)          # umask standard : mkdir naïf naît 0755
+    try:
+        txmod.create_restore_point_app(tx)
+    finally:
+        os.umask(old_umask)
+    assert os.stat(tx.job_dir / "restore").st_mode & 0o777 == 0o700
+
+
 def test_app_restore_point_redacts_pat_on_every_command(tmp_path):
     """Règle 6 : toute commande git ou docker du point de restauration passe
     ``secrets=(pat,)`` à l'exécuteur — la lecture du conteneur par labels et

@@ -64,6 +64,40 @@ def test_run_streams_stdout_to_file(tmp_path):
     assert "err" in text and "octets bruts" not in text
 
 
+def test_run_stdout_path_file_is_private_0600(tmp_path):
+    """La sortie brute d'un exécuteur (dump ``pg_dump`` de la base, compose
+    rendu) naît 0600 DÈS l'ouverture : aucune fenêtre de lecture par les
+    autres utilisateurs locaux pendant l'écriture. Avant, le fichier
+    naissait 0644 (``open()``) et le chmod 0600 n'arrivait qu'à la fin de
+    la transaction — fenêtre de lecture locale pendant tout le dump."""
+    out = tmp_path / "dump.sql"
+    old_umask = os.umask(0o022)          # umask standard : l'ancien open() naissait 0644
+    try:
+        r = proc.run(["bash", "-c", "printf 'donnees\\n'"],
+                     log_path=tmp_path / "x.log", stdout_path=out)
+    finally:
+        os.umask(old_umask)
+    assert r.returncode == 0
+    assert out.is_file()
+    assert os.stat(out).st_mode & 0o777 == 0o600
+
+
+def test_run_creates_the_log_dir_private_0700(tmp_path):
+    """Le dossier des journaux d'un job naît 0700 dès sa création par
+    ``run`` : les journaux (servis par ``GET /jobs/<id>/log``) ne sont ni
+    listables ni traversables par les autres utilisateurs locaux. Avant, le
+    ``mkdir`` par défaut naissait 0755 (0775 sous umask 002)."""
+    log = tmp_path / "job-id" / "logs" / "fetch.log"
+    old_umask = os.umask(0o022)
+    try:
+        r = proc.run(["bash", "-c", "echo ok"], log_path=log)
+    finally:
+        os.umask(old_umask)
+    assert r.returncode == 0
+    assert log.is_file()
+    assert os.stat(log.parent).st_mode & 0o777 == 0o700
+
+
 def test_health_gate_requires_stable_count():
     calls = []
 
