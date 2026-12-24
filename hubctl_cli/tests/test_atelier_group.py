@@ -295,7 +295,7 @@ def test_dry_run_mounts_nothing(bubble_apps, monkeypatch):
     assert not ws_groups.manifest_path().exists()
 
 
-# ── action_atelier : --solo = ancien comportement ────────────────────────────
+# ── action_atelier : défaut solo / --groupe opt-in ───────────────────────────
 
 
 def test_solo_bypasses_group(bubble_apps, monkeypatch):
@@ -310,14 +310,49 @@ def test_solo_bypasses_group(bubble_apps, monkeypatch):
     assert not ws_groups.manifest_path().exists()
 
 
+def test_solo_default_mounts_alone(bubble_apps, monkeypatch):
+    """Sans --solo ni --groupe (nouveau défaut 2026-12-24) : _create_workshop
+    sur la racine seule, _atelier_group_mount JAMAIS appelé, hors TTY sans
+    --yes → création (comportement --solo historique)."""
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    created, grouped = [], []
+    monkeypatch.setattr(actions_mod, "_create_workshop",
+                        lambda c, slug, dry_run=False: created.append(slug) or True)
+    monkeypatch.setattr(actions_mod, "_atelier_group_mount",
+                        lambda c, slug, dry_run=False, oui=False: grouped.append(slug) or 0)
+    actions_mod.action_atelier(_con(), "app-exemple")
+    assert created == ["app-exemple"] and grouped == []
+
+
+def test_solo_refuses_ambiguous_slug(bubble_apps, monkeypatch):
+    """Slug porté par 2 dossiers, chemin solo : refus explicite, rien monté."""
+    _make_app(bubble_apps, "app-dep-bis", slug="app-dep")  # 2e dossier pour app-dep
+    created = []
+    monkeypatch.setattr(actions_mod, "_create_workshop",
+                        lambda c, slug, dry_run=False: created.append(slug) or True)
+    actions_mod.action_atelier(_con(), "app-dep")
+    assert created == []
+
+
+def test_solo_and_groupe_mutually_exclusive(bubble_apps, monkeypatch):
+    created, grouped = [], []
+    monkeypatch.setattr(actions_mod, "_create_workshop",
+                        lambda c, slug, dry_run=False: created.append(slug) or True)
+    monkeypatch.setattr(actions_mod, "_atelier_group_mount",
+                        lambda c, slug, dry_run=False, oui=False: grouped.append(slug) or 0)
+    actions_mod.action_atelier(_con(), "app-exemple", solo=True, groupe=True)
+    assert created == [] and grouped == []
+
+
 # ── Propagation du rc de refus jusqu'à l'exit process (fix revue round 1) ────
 
 
 def test_action_atelier_group_path_returns_refusal_rc(bubble_apps, monkeypatch):
-    """action_atelier, chemin création-groupe : retourne le rc du montage —
+    """action_atelier, chemin création-groupe (défaut historique avant
+    2026-12-24, devenu opt-in ``--groupe``) : retourne le rc du montage —
     hors-TTY sans oui → 2 (script/CI doit pouvoir distinguer un refus)."""
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
-    rc = actions_mod.action_atelier(_con(), "app-exemple")
+    rc = actions_mod.action_atelier(_con(), "app-exemple", groupe=True)
     assert rc == 2
 
 
@@ -325,14 +360,14 @@ def test_action_atelier_group_path_returns_capacity_rc(bubble_apps, monkeypatch)
     """Refus de capacité → rc 2 remonté par action_atelier ; succès → 0."""
     monkeypatch.setattr(actions_mod, "_ws_used_ports",
                         lambda: set(range(10000, 10500)))  # 0 port API libre
-    rc = actions_mod.action_atelier(_con(), "app-exemple")
+    rc = actions_mod.action_atelier(_con(), "app-exemple", groupe=True)
     assert rc == 2
 
     # Succès complet (oui=True, création simulée) → rc 0
     monkeypatch.setattr(actions_mod, "_ws_used_ports", lambda: set())
     monkeypatch.setattr(actions_mod, "_create_workshop",
                         lambda c, slug, dry_run=False: True)
-    rc = actions_mod.action_atelier(_con(), "app-exemple", oui=True)
+    rc = actions_mod.action_atelier(_con(), "app-exemple", groupe=True, oui=True)
     assert rc == 0
 
 

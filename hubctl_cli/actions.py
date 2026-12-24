@@ -5425,17 +5425,19 @@ def _after_remove_bookkeeping(console, folder: str, *, dry_run: bool = False,
 
 def action_atelier(console, app_slug: str, *, dry_run: bool = False,
                    maj: bool = False, prod: bool = False, ref: str | None = None,
-                   solo: bool = False, oui: bool = False) -> int | None:
+                   solo: bool = False, groupe: bool = False, oui: bool = False) -> int | None:
     """Atelier d'une app : créer / mettre à jour (--maj) / déployer en prod (--prod) / supprimer.
 
-    - Atelier inexistant, sans flags → montage groupé (bulle deps + consommateurs,
-      Task 4) ; --solo → ancien montage mono-app ; --yes confirme sans prompt
+    - Atelier inexistant → montage mono-app, DÉFAUT depuis le 2026-12-24
+      (l'ancien --solo) ; --groupe → bulle groupée opt-in (deps +
+      consommateurs, rc 0/1/2) ; --solo no-op conservé pour compat scripts ;
+      --yes confirme sans prompt (chemin --groupe)
     - --maj [--ref R] → _update_workshop (test d'une montée de version sur le clone)
     - --prod → _ship_workshop (déploie origin/main validé, puis supprime l'atelier)
     - Sinon (interactif, TTY requis) → menu 4 choix
 
     Retour : le rc du montage groupé (0 ok / 1 échec / 2 refusé) sur le chemin
-    création-groupe — pour que script/CI distinguent un refus d'un succès ;
+    --groupe — pour que script/CI distinguent un refus d'un succès ;
     None sur tous les autres chemins (comportement historique inchangé).
     """
     con = console or _console
@@ -5443,9 +5445,10 @@ def action_atelier(console, app_slug: str, *, dry_run: bool = False,
 
     # Task 4 (atelier groupé) : l'entrée peut être un slug (APP_SLUG du .env)
     # autant qu'un nom de dossier — résolue tôt pour que les gardes suivantes
-    # (app_dir/compose) portent sur le vrai dossier. --solo et les flags
-    # --maj/--prod conservent la sémantique historique dossier-exact.
-    if not solo and not maj and not prod:
+    # (app_dir/compose) portent sur le vrai dossier. Depuis le 2026-12-24 le
+    # défaut solo en bénéficie aussi ; --maj/--prod conservent la sémantique
+    # historique dossier-exact.
+    if not maj and not prod:
         resolved = _resolve_atelier_target(app_slug)
         if resolved is None:
             return  # inconnu ou ambigu : message déjà affiché
@@ -5468,6 +5471,9 @@ def action_atelier(console, app_slug: str, *, dry_run: bool = False,
     if maj and prod:
         con.print("[red]✗ --maj et --prod sont mutuellement exclusifs.[/red]")
         return
+    if solo and groupe:
+        con.print("[red]✗ --solo et --groupe sont mutuellement exclusifs (le défaut est déjà solo).[/red]")
+        return
 
     # ── FLAGS (scriptables, non interactifs) ──
     # NB : le refus « atelier inexistant » est logé dans _update_workshop /
@@ -5481,16 +5487,15 @@ def action_atelier(console, app_slug: str, *, dry_run: bool = False,
         return
 
     # ── CRÉATION (atelier inexistant) ──
-    if solo:
-        # Ancien comportement (--solo) : montage mono-app, exactement comme avant.
-        if not _ws_exists(app_slug):
-            _create_workshop(con, app_slug, dry_run=dry_run)
-            return
-    elif not _ws_exists(app_slug):
-        # Atelier groupé (Task 4) : bulle complète deps + consommateurs.
-        # Le rc (0/1/2) est retourné tel quel — un refus ne doit JAMAIS
-        # ressembler à un succès pour un script/CI (Global Constraints).
+    if groupe:
+        # Bulle groupée explicite (défaut historique avant 2026-12-24) :
+        # deps + consommateurs directs, rc 0/1/2 — un refus ne doit JAMAIS
+        # ressembler à un succès pour un script/CI.
         return _atelier_group_mount(con, app_slug, dry_run=dry_run, oui=oui)
+    # Défaut : mono-app (--solo devient no-op, conservé pour compat scripts).
+    if not _ws_exists(app_slug):
+        _create_workshop(con, app_slug, dry_run=dry_run)
+        return
 
     # ── MENU INTERACTIF (atelier existant) ──
     ws = _ws_read_env(app_slug)
