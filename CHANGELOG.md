@@ -1,3 +1,29 @@
+## [0.37.2] - 24 décembre 2026
+
+### ⚡ Corrections avant publication : `pg_service`, secrets de journal, permissions des dumps
+- `pg_service` : la convention `container_name: ${APP_SLUG}-postgres` n'était testée que si
+  `APP_SLUG` existait dans le `.env` de l'app — sans la variable, repli silencieux au premier
+  service postgres (composes multi-postgres : le dump partait sur la base de l'outil). La
+  convention du COMPOSE suffit désormais, indépendamment du `.env`, et l'écriture
+  `$APP_SLUG-postgres` (sans accolades) est reconnue.
+- Le compose rendu par `docker compose config` (variables résolues → secrets du `.env` en clair)
+  était journalisé en entier dans `logs/images.log`, servi par `GET /jobs/<id>/log`. `config` est
+  lancé sans interpolation ni résolution (`--no-interpolate --no-env-resolution`, compose v5.8.1)
+  et son stdout passe par un fichier privé — le journal ne reçoit que stderr. Corrigé au passage :
+  sans capture, ce stdout était vide — l'expansion des `image:` à variables est faite localement
+  (`.env` final du work space).
+- Fenêtres de lecture locale fermées : le dump `pg_dump` naît 0600 dès l'ouverture (avant : 0644
+  jusqu'au chmod de fin de transaction), les dossiers `restore/` (Hub et apps) et les journaux de
+  job naissent 0700 (avant : 0755, 0775 sous umask 002).
+- `hubctl --version` : numéro du dépôt (fichier VERSION) sur stdout, sortie 0 — avant :
+  « unrecognized arguments », exit 2.
+- Tests : `apps scan` hermétique (l'assertion sur la source ne dépend plus de la profondeur du
+  TMPDIR via le repli de colonne) + couverture « repli sans troncature » ; `extractall` avec
+  `filter="data"` explicite dans le test d'export (avertissement Python 3.14 — le code de
+  production était déjà filtré) ; README : `app rebuild` et `release` documentés ; docstring
+  `action_update_all` alignée sur le moteur.
+- Suite : 2128 passed, 7 skipped, 3 deselected (TMPDIR par défaut et TMPDIR long).
+
 ## [0.37.1] - 23 décembre 2026
 
 ### ⚡ Correction : `pg_service` sur les composes multi-postgres
