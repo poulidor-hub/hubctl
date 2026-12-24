@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -27,8 +28,35 @@ from hubctl_cli.park_export import export_park
 from hubctl_cli.park_restore import restore_park
 
 
+def _cli_version() -> str:
+    """Numéro de version de hubctl : le fichier ``VERSION`` du dépôt (source
+    de vérité de la release — pyproject « garder synchronisé »), sinon le
+    ``pyproject.toml`` du paquet, sinon ``0.0.0`` — jamais une exception
+    (une installation partielle ne doit pas casser ``--version``)."""
+    pkg_root = Path(__file__).resolve().parent
+    repo_root = pkg_root.parent
+    for path, kind in ((repo_root / "VERSION", "plain"),
+                       (pkg_root / "pyproject.toml", "toml")):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if kind == "plain":
+            version = text.strip()
+            if version:
+                return version
+        else:
+            match = re.search(r'(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"', text)
+            if match:
+                return match.group(1)
+    return "0.0.0"
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hubctl", description="Menu CLI de pilotage du hub POULIDOR.")
+    p.add_argument("--version", action="version",
+                   version=f"hubctl {_cli_version()}",
+                   help="Afficher le numéro de version et quitter.")
     p.add_argument("--no-anim", action="store_true", help="Desactiver l'animation de chargement.")
     p.add_argument("--dry-run", action="store_true", dest="global_dry_run",
                    help="Imprimer les commandes sans les executer.")

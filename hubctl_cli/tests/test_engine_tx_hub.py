@@ -1296,3 +1296,21 @@ def test_undo_rollback_tags_without_tags_is_a_no_op(tmp_path):
     assert txmod.undo_rollback_tags(fx.journal_root, job["id"],
                                     run=lambda cmd, **kw: calls.append(cmd)) == []
     assert calls == []
+
+
+def test_undo_rollback_tags_logs_dir_is_private_0700(tmp_path):
+    """Le dossier ``logs/`` du job — créé pendant la préparation (les git
+    réels passent par ``engine_proc.run``) ou par ``undo_rollback_tags``
+    lui-même — naît 0700 : les journaux (servis par ``GET /jobs/<id>/log``)
+    ne sont ni listables ni traversables par les autres utilisateurs locaux.
+    Avant, le ``mkdir`` par défaut naissait 0755 (0775 sous umask 002)."""
+    fx, job_id = _noted_job(tmp_path)
+    old_umask = os.umask(0o022)          # umask standard : mkdir naïf naît 0755
+    try:
+        assert txmod.undo_rollback_tags(
+            fx.journal_root, job_id,
+            run=lambda cmd, **kw: proc.CmdResult(returncode=0))
+    finally:
+        os.umask(old_umask)
+    mode = os.stat(jrn.job_dir(fx.journal_root, job_id) / "logs").st_mode & 0o777
+    assert mode == 0o700

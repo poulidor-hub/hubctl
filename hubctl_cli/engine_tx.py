@@ -74,6 +74,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -361,6 +362,23 @@ def service_container_name(compose_text: str, service: str) -> str:
     return ""
 
 
+def _is_app_pg_container_name(name: str, slug: str) -> bool:
+    """Vrai si ``container_name`` suit la convention du template pour la base
+    d'une app : ``<slug>-postgres`` (slug connu du ``.env``), ou la variable
+    compose ``APP_SLUG`` suffixée ``-postgres`` — ``${APP_SLUG}-postgres``
+    (accolades, défaut facultatif) ou ``$APP_SLUG-postgres`` (sans accolades).
+    La convention du COMPOSE suffit : la reconnaissance ne dépend pas de la
+    présence de ``APP_SLUG`` dans le ``.env`` (0.37.1 : le test était enfermé
+    dans ``if slug:``, repli silencieux au premier service postgres)."""
+    if not name.endswith("-postgres"):
+        return False
+    if slug and name == f"{slug}-postgres":
+        return True
+    if name.startswith("${"):
+        return "APP_SLUG" in name.split("}", 1)[0]
+    return name == "$APP_SLUG-postgres"
+
+
 def db_target(tx: HubTx) -> tuple[str, str, str]:
     """(conteneur, utilisateur, base) lus dans le ``.env`` vivant : le
     conteneur du Hub est ``hub-db``, ``POSTGRES_USER`` (défaut ``hubadmin``)
@@ -424,7 +442,9 @@ class AppTx(BaseTx):
         services à image postgres (app enveloppant un outil externe avec sa
         propre base) : la base de l'app est le service qui
         suit la convention du template — ``container_name:
-        ${APP_SLUG}-postgres`` ; sans cette convention, premier service à
+        ${APP_SLUG}-postgres`` ou ``$APP_SLUG-postgres``, reconnaissance
+        indépendante de la présence de ``APP_SLUG`` dans le ``.env`` ;
+        sans cette convention, premier service à
         image postgres dans l'ordre du fichier (comportement historique)."""
         compose_path = self.app_dir / _APP_COMPOSE
         text = _read_or_empty(compose_path)
@@ -437,13 +457,10 @@ class AppTx(BaseTx):
                 remedy="le docker-compose.yml de l'app doit porter la base "
                        "dans un service `image: postgres…`")
         slug = self.env.get("APP_SLUG", "").strip()
-        if slug:
-            for service in pg_services:
-                name = service_container_name(text, service)
-                if name == f"{slug}-postgres" or (
-                        name.startswith("${") and "APP_SLUG" in
-                        name.split("}")[0] and name.endswith("-postgres")):
-                    return service
+        for service in pg_services:
+            if _is_app_pg_container_name(service_container_name(text, service),
+                                         slug):
+                return service
         return pg_services[0]
 
     def db_target(self, *, secrets: tuple[str, ...] = ()) -> tuple[str, str, str]:
@@ -977,7 +994,7 @@ def undo_rollback_tags(journal_root: Path, job_id: str, *,
     if not project or not images:
         return []
     job_dir = engine_journal.job_dir(journal_root, job_id)
-    (job_dir / "logs").mkdir(parents=True, exist_ok=True)
+    (job_dir / "logs").mkdir(parents=True, exist_ok=True, mode=0o700)
     log = job_dir / "logs" / "restore_images.log"
     for service, tag in images:
         rollback = image_name(project, service, tag)
@@ -1400,50 +1417,70 @@ def _app_socle_sha(tx: AppTx, run: Callable[..., engine_proc.CmdResult],
 def _app_build_images(tx: AppTx, run: Callable[..., engine_proc.CmdResult],
                       target_app: Path) -> list[str]:
     """Tags qu'attendra le ``up -d`` vivant pour chaque service construit du
-    compose cible : l'``image:`` RÉSOLUE par compose lui-même (``docker
-    compose config`` dans le work space — le même moteur que le build expand
-    ``${APP_SLUG:-…}`` et les autres variables depuis le ``.env`` final ;
-    les composes d'apps récents déclarent ``image:`` avec variables, et les
+    compose cible : l'``image:`` du compose, dont les variables sont
+    EXPANDÉES LOCALEMENT (``_expand_compose_vars`` depuis le ``.env`` final
+    du work space — ``${APP_SLUG:-…}`` et les autres variables ; les
+    composes d'apps récents déclarent ``image:`` avec variables, et les
     littéraux passés à ``docker image inspect`` rendaient un refus daemon
     « invalid reference format » — fausse négative du contrôle, constat
     une app du parc au compose à variables du 13/12/2026), sinon
     ``<projet>-<service>:latest`` (convention
-    du parc : les composes n'en déclarent pas). ``compose config``
-    indisponible ou sortie sans ``image:`` : repli sur l'expansion locale
-    ``${VAR}`` / ``${VAR:-défaut}`` depuis le ``.env`` final du work space,
-    puis sur la valeur brute — jamais une invention."""
+    du parc : les composes n'en déclarent pas). Le rendu par compose
+    (:func:`_resolved_compose_text`) est sans interpolation : la résolution
+    des valeurs reste locale, jamais côté Docker. Image illisible malgré
+    tout : valeur brute — jamais une invention."""
     compose_text = _read_or_empty(target_app / _APP_COMPOSE)
     services = build_services(compose_text)
     if not services:
         return []
+    final_env = _final_env_values(target_app)
     resolved = _resolved_compose_text(tx, run, target_app)
-    declared_raw = service_images(compose_text)
-    if resolved is not None:
-        declared = service_images(resolved)
-    else:
-        try:
-            final_env = env_manager.read_env(target_app / ".env")
-        except (OSError, ValueError):
-            final_env = {}
-        declared = {service: _expand_compose_vars(image, final_env)
-                    for service, image in declared_raw.items()}
+    declared_raw = service_images(resolved) if resolved is not None \
+        else service_images(compose_text)
+    declared = {service: _expand_compose_vars(image, final_env)
+                for service, image in declared_raw.items()}
     return [declared.get(service) or image_name(tx.project, service)
             for service in services]
 
 
+def _final_env_values(work_app: Path) -> dict[str, str]:
+    """Valeurs du ``.env`` FINAL du work space (l'expansion locale des
+    ``image:``) ; ``{}`` si le fichier est illisible — le repli est
+    best-effort, jamais une interpolation inventée."""
+    try:
+        return env_manager.read_env(work_app / ".env")
+    except (OSError, ValueError):
+        return {}
+
+
 def _resolved_compose_text(tx: AppTx, run: Callable[..., engine_proc.CmdResult],
                            work_app: Path) -> str | None:
-    """Compose du work space RÉSOLU par compose lui-même (``docker compose
+    """Compose du work space RENDU par compose lui-même (``docker compose
     -p <projet> config`` — lecture pure, ``.env`` du work space lu, jamais
-    le vivant) ; ``None`` si la commande échoue : le repli (expansion
-    locale) prend le relais, l'échec n'est jamais silencieux — il est
+    le vivant), SANS résolution des valeurs : ``--no-interpolate`` et
+    ``--no-env-resolution`` gardent les variables littérales — la résolution
+    des secrets (mots de passe, clés du ``.env`` de l'app) reste LOCALE
+    (:func:`_expand_compose_vars`), jamais côté Docker, sinon tout le
+    ``.env`` atterrirait rendu dans la sortie. Ce stdout ne passe JAMAIS par
+    le journal (``stdout_path`` privé : ``logs/images.log``, servi par
+    ``GET /jobs/<id>/log``, ne reçoit que stderr) — avant, le compose résolu
+    y était journalisé en clair. ``None`` si la commande échoue (flags
+    absents d'un vieux compose compris) : le repli (expansion locale sur le
+    compose brut) prend le relais, l'échec n'est jamais silencieux — il est
     journalisé dans ``logs/images.log``."""
-    result = run(["docker", "compose", "-p", tx.project, "config"],
-                 cwd=work_app, log_path=tx.log("images"),
-                 timeout=_DOCKER_READ_TIMEOUT)
-    if result.returncode != 0 or result.timed_out:
-        return None
-    return result.stdout
+    fd, raw_path = tempfile.mkstemp(prefix="hubctl-compose-config-")
+    os.close(fd)                                     # créé 0600 par mkstemp
+    try:
+        result = run(["docker", "compose", "-p", tx.project, "config",
+                      "--no-interpolate", "--no-env-resolution"],
+                     cwd=work_app, log_path=tx.log("images"),
+                     stdout_path=Path(raw_path), capture=True,
+                     timeout=_DOCKER_READ_TIMEOUT)
+        if result.returncode != 0 or result.timed_out:
+            return None
+        return result.stdout
+    finally:
+        Path(raw_path).unlink(missing_ok=True)
 
 
 _COMPOSE_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
@@ -1929,7 +1966,7 @@ def create_restore_point(tx: HubTx) -> dict:
     log = tx.log("restore_point")
     secrets = _pat_secrets(tx)
     restore = tx.job_dir / "restore"
-    restore.mkdir(parents=True, exist_ok=True)
+    restore.mkdir(parents=True, exist_ok=True, mode=0o700)
     project = tx.project
     # rien ne se re-marque ici : les étiquettes de retour arrière ont été
     # posées AVANT le build de la préparation, sur l'image alors en service
@@ -2730,7 +2767,7 @@ def create_restore_point_app(tx: AppTx) -> dict:
     # lancent ``engine_git`` (règle 6)
     run = _with_secrets(tx.run, secrets)
     restore = tx.job_dir / "restore"
-    restore.mkdir(parents=True, exist_ok=True)
+    restore.mkdir(parents=True, exist_ok=True, mode=0o700)
     project = tx.project
     container, user, db = tx.db_target(secrets=secrets)
     if not user or not db:

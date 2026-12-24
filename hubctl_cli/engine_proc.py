@@ -95,24 +95,39 @@ def redact(text: str, secrets: Iterable[str]) -> str:
     return text
 
 
+def _open_private_stdout(path: Path):
+    """Ouvre ``path`` en écriture, le fichier né 0600 DÈS l'ouverture
+    (``os.open`` — quelle que soit l'umask) : les sorties brutes d'un
+    exécuteur (dump ``pg_dump`` de la base, compose rendu) ne sont jamais
+    lisibles par les autres utilisateurs locaux pendant l'écriture. Avant,
+    le fichier naissait 0644 (``open()``) et le chmod 0600 n'arrivait qu'à
+    la fin de la transaction : fenêtre de lecture locale."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    return os.fdopen(fd, "wb")
+
+
 def run(cmd: list[str], *, log_path: Path, cwd: Path | None = None,
         env: dict[str, str] | None = None, timeout: float = 600.0,
         stdin_path: Path | None = None, secrets: tuple[str, ...] = (),
         stdout_path: Path | None = None, capture: bool = False) -> CmdResult:
     """Exécute cmd dans son propre groupe de processus et journalise la sortie.
 
-    stdout (ou les octets bruts de stdout_path) et stderr sont capturés ; le
+    stdout (ou les octets bruts de stdout_path — fichier né 0600,
+    :func:`_open_private_stdout`) et stderr sont capturés ; le
     journal ne reçoit que des lignes passées par `redact`. Au-delà du budget
     `timeout`, tout le groupe reçoit SIGKILL : CmdResult porte alors
     timed_out=True et returncode=None. Binaire absent → 127.
     """
     start = time.monotonic()
     log_path = Path(log_path)
-    log_path.parent.mkdir(parents=True, exist_ok=True)
+    # le dossier des journaux naît 0700 : servis par ``GET /jobs/<id>/log``,
+    # ils portent l'activité du job (rédigés, mais jamais listables par les
+    # autres utilisateurs locaux)
+    log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     stdin_handle = open(stdin_path, "rb") if stdin_path is not None else None
     stderr_handle = tempfile.TemporaryFile()
-    stdout_handle = open(stdout_path, "wb") if stdout_path is not None \
-        else tempfile.TemporaryFile()
+    stdout_handle = _open_private_stdout(stdout_path) \
+        if stdout_path is not None else tempfile.TemporaryFile()
     try:
         try:
             process = subprocess.Popen(

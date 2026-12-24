@@ -2,6 +2,7 @@
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
 from unittest import mock
+from pathlib import Path
 
 import pytest
 
@@ -57,6 +58,19 @@ def test_parser_flags():
     args = p.parse_args(["--no-anim", "--dry-run"])
     assert args.no_anim is True
     assert args.global_dry_run is True
+
+
+def test_version_option_prints_repo_version_and_exits_zero(capsys):
+    """``hubctl --version`` : le numéro du dépôt (fichier VERSION, source de
+    vérité de la release) sur stdout, sortie 0. Jusqu'en 0.37.1 :
+    « unrecognized arguments », exit 2 — aucune commande d'un script ne
+    pouvait afficher la version installée."""
+    expected = (Path(__file__).resolve().parent.parent.parent
+                / "VERSION").read_text(encoding="utf-8").strip()
+    with pytest.raises(SystemExit) as excinfo:
+        build_parser().parse_args(["--version"])
+    assert excinfo.value.code == 0
+    assert f"hubctl {expected}" in capsys.readouterr().out
 
 
 def test_parser_defaults():

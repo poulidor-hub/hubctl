@@ -934,6 +934,15 @@ def test_apps_scan_prints_table_counts_and_manual_apps(tmp_path, monkeypatch):
     rapport, une app non gérée n'est pas une erreur de la commande. Rien
     n'est écrit (lecture seule)."""
     fx = helpers.make_app_parc(tmp_path)
+    # Hermeticité : l'URL remote de la fixture vit sous tmp_path — sa
+    # longueur dépend du TMPDIR, et sur un TMPDIR long le repli de la
+    # colonne « remote » (overflow="fold") coupait ``monapp.git`` en deux,
+    # rendant l'assertion sur la source fausse. La source est fixée ici :
+    # courte et stable, indépendante du TMPDIR (le scan ne lit que la
+    # configuration git, jamais le réseau).
+    subprocess.run(["git", "-C", str(fx.app_dir), "remote", "set-url",
+                    "origin", "https://git.exemple/monapp.git"],
+                   check=True, capture_output=True)
     (fx.app_dir / ".workshop.env").write_text("X=1\n")        # atelier actif
     apps = fx.app_dir.parent
     legacy = apps / "legacyapp"                               # compose + Makefile, pas de .git
@@ -955,7 +964,7 @@ def test_apps_scan_prints_table_counts_and_manual_apps(tmp_path, monkeypatch):
         assert column in text
     # l'app gérée : son identité résolue, l'atelier signalé, l'arbre propre
     assert "monapp" in text and "gérée" in text
-    assert fx.remote_app.name in text                       # la source
+    assert "https://git.exemple/monapp.git" in text          # la source (fixée)
     # les apps à reprendre à la main, avec leur raison
     assert "à reprendre à la main" in text
     assert "legacyapp" in text and "pas de dépôt git" in text
@@ -964,12 +973,51 @@ def test_apps_scan_prints_table_counts_and_manual_apps(tmp_path, monkeypatch):
     assert "3 dossiers" in text and "1 gérée" in text
     assert "2 à reprendre à la main" in text and "1 en atelier" in text
     assert "0 à l'arbre modifié" in text
-    # sur un terminal étroit, la source se replie mais n'est jamais tronquée
+    # sur un terminal étroit, la source reste entière — jamais tronquée
+    # (repli éventuel : l'assertion se fait sur la colonne « remote »
+    # reconstituée, le point de coupure ne doit jamais décider du verdict)
     narrow = _console()
     narrow.width = 100
     assert actions.action_apps_scan(narrow) == 0
-    assert fx.remote_app.name in _console_text(narrow)
-    assert "…" not in _console_text(narrow)
+    narrow_text = _console_text(narrow)
+    assert "https://git.exemple/monapp.git" in _remote_column(narrow_text)
+    assert "…" not in narrow_text
+
+
+def _remote_column(text: str) -> str:
+    """Colonne « remote » du tableau reconstituée : 4ᵉ cellule de chaque
+    ligne de tableau (bordures ``│``), segments du repli concaténés. Une
+    valeur longue repliée par rich (``overflow="fold"``) s'y relit d'un bout
+    à l'autre — le texte global ne peut PAS servir : les autres colonnes
+    s'intercalent entre les segments du repli. Le point de coupure dépend de
+    la largeur et de l'environnement : jamais lui décider du verdict."""
+    cells: list[str] = []
+    for line in text.splitlines():
+        if "│" not in line:
+            continue                    # bordures ┏━┳ / titres / pied du rapport
+        parts = line.split("│")
+        if len(parts) >= 9:             # dossier|slug|projet|remote|atelier|arbre|état
+            cells.append(parts[4].strip())
+    return "".join(cells)
+
+
+def test_apps_scan_folds_a_long_remote_without_truncation(tmp_path, monkeypatch):
+    """La colonne « remote » se replie (``overflow="fold"``) sans jamais
+    tronquer : sur une source longue FIXÉE (la profondeur de tmp_path ne
+    doit jamais décider du verdict — bug d'hermeticité du test historique),
+    l'URL complète se relit sur la colonne reconstituée et aucun « … » de
+    troncature n'apparaît."""
+    fx = helpers.make_app_parc(tmp_path)
+    long_url = "https://git.exemple/depots/" + "a" * 80 + "/monapp.git"
+    subprocess.run(["git", "-C", str(fx.app_dir), "remote", "set-url",
+                    "origin", long_url], check=True, capture_output=True)
+    _park(monkeypatch, fx)
+    out = _console()
+    out.width = 100
+    assert actions.action_apps_scan(out) == 0
+    text = _console_text(out)
+    assert long_url in _remote_column(text)
+    assert "…" not in text
 
 
 def test_apps_scan_flags_dirty_tree(tmp_path, monkeypatch):

@@ -75,7 +75,7 @@ def test_export_park_archive_contains_all_secrets(fake_parc, tmp_path, monkeypat
     extracted = tmp_path / "extracted"
     extracted.mkdir()
     with tarfile.open(archive, "r:gz") as tar:
-        tar.extractall(extracted)
+        tar.extractall(extracted, filter="data")   # archive propre du test : filtre explicite (avertissement 3.14)
 
     sec = extracted / "secrets"
     assert (sec / "jwt_private_key.pem").read_bytes() == b"-----PRIVATE-----\n"

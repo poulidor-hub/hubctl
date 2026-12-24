@@ -364,7 +364,8 @@ def test_install_prepare_clones_into_workspace_and_builds(tmp_path):
     assert clone == [["git", "clone", "--branch", "main", str(fx.remote_app), str(work_app)]]
     compose = _compose_calls(runner)
     assert [c for c, _kw in compose] == [["docker", "compose", "-p", "monapp", "build"],
-                                         ["docker", "compose", "-p", "monapp", "config"]]
+                                         ["docker", "compose", "-p", "monapp", "config",
+                                          "--no-interpolate", "--no-env-resolution"]]
     assert compose[0][1]["cwd"] == work_app
     assert compose[0][1]["timeout"] == proc.Budgets().build
     inspects = [c[3] for c, _kw in runner.calls if c[:3] == ["docker", "image", "inspect"]]
@@ -1323,7 +1324,8 @@ def test_install_honours_identity_folder_and_project(tmp_path):
     assert (tx.app_dir / "VERSION").read_text().strip() == "4.11.0"
     compose = [c for c, _kw in _compose_calls(runner)]
     assert compose == [["docker", "compose", "-p", "dossier_app", "build"],
-                       ["docker", "compose", "-p", "dossier_app", "config"],
+                       ["docker", "compose", "-p", "dossier_app", "config",
+                        "--no-interpolate", "--no-env-resolution"],
                        ["docker", "compose", "-p", "dossier_app", "up", "-d"],
                        ["docker", "compose", "-p", "dossier_app", "restart", "api"],
                        ["docker", "compose", "-p", "dossier_app", "restart", "frontend"]]

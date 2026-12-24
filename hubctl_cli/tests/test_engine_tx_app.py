@@ -311,6 +311,57 @@ def test_apptx_pg_service_first_postgres_without_convention(tmp_path):
     assert tx.pg_service == "base_outil"
 
 
+def test_apptx_pg_service_convention_without_app_slug_in_env(tmp_path):
+    """Compose multi-postgres SANS ``APP_SLUG`` dans le ``.env`` (variable
+    pas encore écrite, .env minimal) : la convention du compose —
+    ``container_name: ${APP_SLUG}-postgres`` — suffit à désigner la base de
+    l'app. 0.37.1 enfermait le test de convention dans ``if slug:`` : sans
+    la variable, repli silencieux au PREMIER service postgres — le dump du
+    point de restauration partait sur la base de l'outil, exactement le cas
+    que la version visait."""
+    fx = helpers.make_app_parc(tmp_path)
+    _set_env(fx, {"APP_SLUG": None})             # .env sans APP_SLUG
+    (fx.app_dir / "docker-compose.yml").write_text(
+        "services:\n"
+        "  outil-db:\n"
+        "    image: postgres:15-alpine\n"
+        "    container_name: outil-postgres\n"
+        "  postgres:\n"
+        "    image: postgres:15-alpine\n"
+        "    container_name: ${APP_SLUG}-postgres\n"
+        "  api:\n"
+        "    build:\n"
+        "      context: .\n",
+        encoding="utf-8")
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}))
+    assert tx.pg_service == "postgres"
+
+
+@pytest.mark.parametrize("container_name", [
+    "${APP_SLUG}-postgres",                      # accolades, sans défaut
+    "${APP_SLUG:-monapp}-postgres",              # accolades, avec défaut
+    "$APP_SLUG-postgres",                        # sans accolades (non reconnu en 0.37.1)
+])
+def test_apptx_pg_service_recognizes_every_convention_writings(tmp_path,
+                                                               container_name):
+    """Les trois écritures de la convention ``container_name`` du template
+    (variable ``APP_SLUG``, accolades facultatives, défaut facultatif)
+    désignent la base de l'app, avec le ``APP_SLUG`` du ``.env`` —
+    ``$APP_SLUG-postgres`` n'était pas reconnu en 0.37.1."""
+    fx = helpers.make_app_parc(tmp_path)
+    (fx.app_dir / "docker-compose.yml").write_text(
+        "services:\n"
+        "  outil-db:\n"
+        "    image: postgres:15-alpine\n"
+        "    container_name: outil-postgres\n"
+        "  postgres:\n"
+        "    image: postgres:15-alpine\n"
+        f"    container_name: {container_name}\n",
+        encoding="utf-8")
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}))
+    assert tx.pg_service == "postgres"
+
+
 def test_apptx_db_target_resolves_container_by_labels(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
     runner = helpers.HybridRunner(stdout={"docker": "nom-reel-postgres\n"})
@@ -488,6 +539,80 @@ def test_compose_images_is_authoritative_over_declared_image(tmp_path):
         encoding="utf-8")
     _runner, _log, images = _compose_images(fx, _COMPOSE_V5_IMAGES)
     assert images["api"] == "monapp-api:latest"
+
+
+def test_resolved_compose_config_stdout_never_reaches_images_log(
+        tmp_path, monkeypatch):
+    """``docker compose config`` rend le compose APRÈS résolution des
+    variables — les secrets du ``.env`` de l'app y figurent en clair : ce
+    stdout ne doit JAMAIS atteindre ``logs/images.log`` (servi par
+    ``GET /jobs/<id>/log``). 0.37.1 lançait ``config`` sans ``stdout_path`` :
+    tout le stdout partait dans le journal. Preuve par un vrai
+    ``engine_proc.run`` avec un binaire ``docker`` factice sur PATH : la
+    valeur secrète revient bien par le canal privé (capture), pas par le
+    journal ; les options bloquant l'interpolation/résolution sont passées à
+    la commande (la résolution des secrets reste locale)."""
+    fx = helpers.make_app_parc(tmp_path)
+    secret = "mot-de-passe-app-tres-secret-42"
+    _set_env(fx, {"POSTGRES_PASSWORD": secret})
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "docker"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "echo 'services:'\n"
+        "echo '  api:'\n"
+        "echo '    image: monapp-api:latest'\n"
+        "echo '    environment:'\n"
+        f"echo '      POSTGRES_PASSWORD: {secret}'\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    calls: list[list[str]] = []
+
+    def run_spy(cmd, **kw):
+        calls.append(list(cmd))
+        return proc.run(cmd, **kw)
+
+    resolved = txmod._resolved_compose_text(tx, run_spy, fx.app_dir)
+    assert resolved is not None and secret in resolved   # canal privé : la capture
+    cmd = calls[0]
+    assert cmd[:2] == ["docker", "compose"]
+    assert "--no-interpolate" in cmd and "--no-env-resolution" in cmd
+    log_path = tx.log("images")
+    assert log_path.is_file()
+    assert secret not in log_path.read_text(encoding="utf-8")
+
+
+def test_app_build_images_expands_image_vars_from_final_env(tmp_path):
+    """``config`` est lancé sans interpolation (les secrets ne sont jamais
+    résolus côté Docker) : l'expansion des ``image:`` reste LOCALE —
+    ``.env`` final du work space, ``_expand_compose_vars`` — sinon la
+    bascule attendrait des littéraux ``${…}`` (refus daemon « invalid
+    reference format », fausse négative du contrôle d'images)."""
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "docker-compose.yml").write_text(
+        "services:\n"
+        "  api:\n"
+        "    build:\n"
+        "      context: .\n"
+        "    image: ${APP_SLUG}-api:${APP_VERSION:-latest}\n")
+    (work / ".env").write_text("APP_SLUG=monapp\n")
+    fx = helpers.make_app_parc(tmp_path)
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}))
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kw):
+        calls.append(list(cmd))
+        return proc.CmdResult(
+            returncode=0, timed_out=False, duration=0.0,
+            stdout="services:\n"
+                   "  api:\n"
+                   "    image: ${APP_SLUG}-api:${APP_VERSION:-latest}\n")
+
+    assert txmod._app_build_images(tx, fake_run, work) == ["monapp-api:latest"]
+    assert "--no-interpolate" in calls[0] and "--no-env-resolution" in calls[0]
 
 
 def test_compose_images_follows_the_identity_project(tmp_path):
@@ -1380,7 +1505,8 @@ def test_app_prepare_plan_shape_and_step_order(tmp_path):
     assert [c for c, _kw in compose] == [
         ["docker", "compose", "-p", "monapp", "images", "--format", "json"],
         ["docker", "compose", "-p", "monapp", "build"],
-        ["docker", "compose", "-p", "monapp", "config"]]
+        ["docker", "compose", "-p", "monapp", "config",
+         "--no-interpolate", "--no-env-resolution"]]
     assert all(kw["cwd"] == work_app for _c, kw in compose)
     assert not [(c, kw) for c, kw in runner.calls
                 if c[0] == "docker" and kw.get("cwd")
@@ -1989,6 +2115,21 @@ def test_app_restore_point_dump_is_private_0600(tmp_path, monkeypatch):
     dump_path = tx.job_dir / "restore" / "app_db.sql"
     assert dump_path.is_file()
     assert os.stat(dump_path).st_mode & 0o777 == 0o600
+
+
+def test_app_restore_point_restore_dir_is_private_0700(tmp_path):
+    """Le dossier ``restore/`` (dump + ``.env`` copié + manifeste) naît 0700
+    : ni traversée ni listing par les autres utilisateurs locaux pendant le
+    ``pg_dump``. Avant, il naissait 0755 — le dump y restait listable même
+    privé."""
+    fx = helpers.make_app_parc(tmp_path)
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    old_umask = os.umask(0o022)          # umask standard : mkdir naïf naît 0755
+    try:
+        txmod.create_restore_point_app(tx)
+    finally:
+        os.umask(old_umask)
+    assert os.stat(tx.job_dir / "restore").st_mode & 0o777 == 0o700
 
 
 def test_app_restore_point_redacts_pat_on_every_command(tmp_path):
