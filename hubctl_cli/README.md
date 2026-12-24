@@ -45,6 +45,7 @@ absent ou non synchronisé depuis 7+ jours.
 
 ```bash
 ./hubctl atelier <app>                  # créer l'atelier, ou menu 4 choix s'il existe
+./hubctl atelier <app> --groupe         # opt-in : bulle déps + consommateurs (test du M2M inter-apps)
 ./hubctl atelier <app> --maj            # MAJ atelier : git fetch + checkout origin/main + rebuild -ws
 ./hubctl atelier <app> --maj --ref R    # idem sur une branche/tag (défaut: main)
 ./hubctl atelier <app> --prod           # déployer origin/main validé en prod + supprimer l'atelier
@@ -54,6 +55,13 @@ absent ou non synchronisé depuis 7+ jours.
 ```
 
 - L'atelier teste les montées de version sur le clone de DB (migrations rejouées au boot).
+- Défaut : l'atelier monte **l'app seule** ; si elle déclare des contacts M2M
+  (déps ou consommateurs directs), un avertissement non bloquant s'affiche à la
+  création — en solo ils ne sont pas joignables (isolation M2M).
+- `--groupe` : uniquement pour tester le M2M inter-apps — monte la bulle
+  (déps + consommateurs directs). Code retour : 0 ok / 1 échec / 2 refusé
+  (hors TTY sans `--yes` → rc 2) ; `--yes` confirme sans prompt.
+- `--solo` : no-op historique (le défaut est déjà solo), conservé pour compat scripts.
 - `--prod` exige que l'atelier ait testé `main` au commit courant d'`origin/main`.
 - Rollback git automatique en cas d'échec ; atelier conservé si le déploiement prod échoue.
 

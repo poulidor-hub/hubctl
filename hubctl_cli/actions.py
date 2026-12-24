@@ -5433,7 +5433,11 @@ def _warn_solo_m2m(console, app_folder: str) -> None:
         plan = dependencies.resolve_group(root_slug)
     except Exception:
         return
-    contacts = sorted(set(plan.direct_deps) | set(plan.dependents))
+    # Contacts réels uniquement : un slug déclaré sans dossier installé
+    # (fantôme) est déjà exclu des membres par resolve_group (warning) — il ne
+    # doit pas non plus apparaître ici comme « contact M2M » injoignable.
+    contacts = sorted((set(plan.direct_deps) | set(plan.dependents))
+                      & set(plan.members))
     if not contacts:
         return
     con.print(f"[yellow]⚠ L'app déclare {len(contacts)} contact(s) M2M : "
@@ -5498,6 +5502,12 @@ def action_atelier(console, app_slug: str, *, dry_run: bool = False,
     # NB : le refus « atelier inexistant » est logé dans _update_workshop /
     # _ship_workshop eux-mêmes (préchecks Task 2/3) — on route donc vers eux
     # sans vérifier _ws_exists au préalable.
+    # Revue post-merge : --groupe ne pilote que le routage de CRÉATION ;
+    # combiné à --maj/--prod il est ignoré → avertissement non bloquant
+    # (plutôt qu'un silence trompeur pour un script).
+    if groupe and (maj or prod):
+        con.print("[yellow]⚠ --groupe ignoré avec --maj/--prod — le routage "
+                  "groupe ne concerne que la création d'atelier.[/yellow]")
     if maj:
         _update_workshop(con, app_slug, ref or "main", dry_run=dry_run)
         return

@@ -17,7 +17,10 @@ MONTAGE → ÉCHEC → MANIFEST) :
   succès complet (jamais en dry-run) ; ateliers préexistants réutilisés,
   JAMAIS touchés ; entrée résolue comme ``_resolve_atelier_target``
   (dossier-exact prioritaire) ;
-- ``action_atelier(--solo)`` : ancien chemin mono-app conservé.
+- ``action_atelier`` : défaut solo depuis le 2026-12-24 (montage mono-app ;
+  avertissement M2M non bloquant, contacts réels uniquement), ``--groupe``
+  opt-in (bulle déps + consommateurs), ``--solo`` no-op conservé pour compat
+  scripts.
 
 Aucun docker réel : ``_create_workshop``/``_remove_workshop`` sont mockés
 (l'orchestration est testée, pas leurs internes), pattern
@@ -325,13 +328,21 @@ def test_solo_default_mounts_alone(bubble_apps, monkeypatch):
 
 
 def test_solo_refuses_ambiguous_slug(bubble_apps, monkeypatch):
-    """Slug porté par 2 dossiers, chemin solo : refus explicite, rien monté."""
+    """Slug porté par 2 dossiers, chemin solo : refus explicite — le message
+    d'ambiguïté émis par ``_resolve_atelier_target`` (via ``_console``) est
+    affiché et rien n'est monté."""
     _make_app(bubble_apps, "app-dep-bis", slug="app-dep")  # 2e dossier pour app-dep
+    # Le message d'ambiguïté passe par le _console du module (pas la console
+    # passée à action_atelier) : même mock pour capturer les deux canaux.
+    con = _con()
+    monkeypatch.setattr(actions_mod, "_console", con)
     created = []
     monkeypatch.setattr(actions_mod, "_create_workshop",
                         lambda c, slug, dry_run=False: created.append(slug) or True)
-    actions_mod.action_atelier(_con(), "app-dep")
+    actions_mod.action_atelier(con, "app-dep")
     assert created == []
+    printed = " ".join(str(c.args[0]) for c in con.print.call_args_list if c.args)
+    assert "ambigu" in printed and "dossiers candidats" in printed
 
 
 def test_solo_and_groupe_mutually_exclusive(bubble_apps, monkeypatch):
@@ -342,6 +353,26 @@ def test_solo_and_groupe_mutually_exclusive(bubble_apps, monkeypatch):
                         lambda c, slug, dry_run=False, oui=False: grouped.append(slug) or 0)
     actions_mod.action_atelier(_con(), "app-exemple", solo=True, groupe=True)
     assert created == [] and grouped == []
+
+
+def test_groupe_with_maj_warns_ignored(bubble_apps, monkeypatch):
+    """``--groupe`` + ``--maj`` : avertissement non bloquant (« --groupe ignoré »)
+    et routage ``--maj`` inchangé — ``_update_workshop`` appelé,
+    ``_atelier_group_mount`` jamais (le routage groupe ne concerne que la
+    création d'atelier)."""
+    updated, grouped = [], []
+    monkeypatch.setattr(actions_mod, "_update_workshop",
+                        lambda c, slug, ref, dry_run=False:
+                        updated.append((slug, ref)) or True)
+    monkeypatch.setattr(actions_mod, "_atelier_group_mount",
+                        lambda c, slug, dry_run=False, oui=False:
+                        grouped.append(slug) or 0)
+    con = _con()
+    actions_mod.action_atelier(con, "app-exemple", groupe=True, maj=True, ref="v2")
+    printed = " ".join(str(c.args[0]) for c in con.print.call_args_list if c.args)
+    assert "--groupe ignoré" in printed
+    assert updated == [("app-exemple", "v2")]
+    assert grouped == []
 
 
 # ── Avertissement M2M du montage solo (Task 3, non bloquant) ────────────────
@@ -370,6 +401,24 @@ def test_solo_no_warning_without_contacts(bubble_apps, monkeypatch):
     con = _con()
     actions_mod.action_atelier(con, "app-hermite")
     assert not any("--groupe" in str(c.args[0]) for c in con.print.call_args_list if c.args)
+
+
+def test_solo_warning_ignores_ghost_dep(bubble_apps, monkeypatch):
+    """Dep déclarée sans dossier installé (fantôme) : le warning solo ne la
+    mentionne PAS (resolve_group l'exclut des membres) et ne la compte pas —
+    seul le contact réel est signalé ; la création se fait quand même."""
+    _make_app(bubble_apps, "app-orpheline", depends=["app-fantome", "app-dep"])
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    created = []
+    monkeypatch.setattr(actions_mod, "_create_workshop",
+                        lambda c, slug, dry_run=False: created.append(slug) or True)
+    con = _con()
+    actions_mod.action_atelier(con, "app-orpheline")
+    assert created == ["app-orpheline"]  # l'avertissement ne bloque pas
+    printed = " ".join(str(c.args[0]) for c in con.print.call_args_list if c.args)
+    assert "app-fantome" not in printed  # le fantôme n'est pas un « contact M2M »
+    assert "app-dep" in printed  # le contact réel reste signalé
+    assert "1 contact" in printed  # compté une fois, pas deux
 
 
 # ── Propagation du rc de refus jusqu'à l'exit process (fix revue round 1) ────
@@ -411,8 +460,8 @@ def test_dispatch_atelier_propagates_group_refusal_rc(monkeypatch):
 
 
 def test_dispatch_atelier_none_rc_stays_zero(monkeypatch):
-    """action_atelier retournant None (menu, --maj, --prod, --solo) → exit 0,
-    comportement historique inchangé."""
+    """action_atelier retournant None (défaut solo, menu, --maj, --prod ;
+    --solo n'est plus qu'un no-op) → exit 0, comportement historique inchangé."""
     import hubctl_cli.__main__ as m
     monkeypatch.setattr(m, "_resolve_mode", lambda args: "dev")
     with mock.patch.object(m, "action_atelier", return_value=None) as fn:
