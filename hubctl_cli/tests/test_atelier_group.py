@@ -344,6 +344,34 @@ def test_solo_and_groupe_mutually_exclusive(bubble_apps, monkeypatch):
     assert created == [] and grouped == []
 
 
+# ── Avertissement M2M du montage solo (Task 3, non bloquant) ────────────────
+
+
+def test_solo_warns_about_m2m_contacts(bubble_apps, monkeypatch):
+    """app-exemple a une dep (app-dep) et un consommateur (app-cpta) :
+    le montage solo avertit (non bloquant) et crée quand même."""
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    created = []
+    monkeypatch.setattr(actions_mod, "_create_workshop",
+                        lambda c, slug, dry_run=False: created.append(slug) or True)
+    con = _con()
+    actions_mod.action_atelier(con, "app-exemple")
+    assert created == ["app-exemple"]  # l'avertissement ne bloque pas
+    printed = " ".join(str(c.args[0]) for c in con.print.call_args_list if c.args)
+    assert "app-dep" in printed and "app-cpta" in printed and "--groupe" in printed
+
+
+def test_solo_no_warning_without_contacts(bubble_apps, monkeypatch):
+    """App autonome (aucun depends.yaml, aucun consommateur) : aucun avertissement."""
+    _make_app(bubble_apps, "app-hermite")
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(actions_mod, "_create_workshop",
+                        lambda c, slug, dry_run=False: True)
+    con = _con()
+    actions_mod.action_atelier(con, "app-hermite")
+    assert not any("--groupe" in str(c.args[0]) for c in con.print.call_args_list if c.args)
+
+
 # ── Propagation du rc de refus jusqu'à l'exit process (fix revue round 1) ────
 
 

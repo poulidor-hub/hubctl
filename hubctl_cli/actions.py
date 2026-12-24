@@ -5423,6 +5423,25 @@ def _after_remove_bookkeeping(console, folder: str, *, dry_run: bool = False,
                   "(manifeste mis à jour).[/yellow]")
 
 
+def _warn_solo_m2m(console, app_folder: str) -> None:
+    """Avertissement non bloquant du montage solo : contacts M2M (déps +
+    consommateurs directs) non joignables depuis l'atelier (isolation AN-2).
+    Lecture disque best-effort — jamais bloquante, jamais une exception."""
+    con = console or _console
+    try:
+        root_slug = dependencies._app_slug(hub_state.APPS_DIR / app_folder)
+        plan = dependencies.resolve_group(root_slug)
+    except Exception:
+        return
+    contacts = sorted(set(plan.direct_deps) | set(plan.dependents))
+    if not contacts:
+        return
+    con.print(f"[yellow]⚠ L'app déclare {len(contacts)} contact(s) M2M : "
+              f"{', '.join(contacts)}[/yellow]")
+    con.print("[yellow]  En solo, l'atelier ne pourra PAS joindre ces apps "
+              "(isolation M2M) — utilisez --groupe pour tester le M2M inter-apps.[/yellow]")
+
+
 def action_atelier(console, app_slug: str, *, dry_run: bool = False,
                    maj: bool = False, prod: bool = False, ref: str | None = None,
                    solo: bool = False, groupe: bool = False, oui: bool = False) -> int | None:
@@ -5494,6 +5513,10 @@ def action_atelier(console, app_slug: str, *, dry_run: bool = False,
         return _atelier_group_mount(con, app_slug, dry_run=dry_run, oui=oui)
     # Défaut : mono-app (--solo devient no-op, conservé pour compat scripts).
     if not _ws_exists(app_slug):
+        # Task 3 : avertissement M2M NON bloquant — l'atelier solo ne peut pas
+        # joindre les contacts M2M de l'app (isolation AN-2) ; la création
+        # se fait quand même (lecture disque best-effort, exception avalée).
+        _warn_solo_m2m(con, app_slug)
         _create_workshop(con, app_slug, dry_run=dry_run)
         return
 
