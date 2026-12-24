@@ -377,8 +377,9 @@ def test_dispatch_atelier_propagates_group_refusal_rc(monkeypatch):
     None (défaut solo, menu, --maj, --prod) → 0."""
     import hubctl_cli.__main__ as m
     monkeypatch.setattr(m, "_resolve_mode", lambda args: "dev")
-    monkeypatch.setattr(m, "action_atelier", lambda **kwargs: 2)
-    assert m.main(["atelier", "shop", "--groupe"]) == 2
+    with mock.patch.object(m, "action_atelier", return_value=2) as fn:
+        assert m.main(["atelier", "shop", "--groupe"]) == 2
+    assert fn.call_args.kwargs["groupe"] is True
 
 
 def test_dispatch_atelier_none_rc_stays_zero(monkeypatch):
@@ -386,8 +387,9 @@ def test_dispatch_atelier_none_rc_stays_zero(monkeypatch):
     comportement historique inchangé."""
     import hubctl_cli.__main__ as m
     monkeypatch.setattr(m, "_resolve_mode", lambda args: "dev")
-    monkeypatch.setattr(m, "action_atelier", lambda **kwargs: None)
-    assert m.main(["atelier", "shop"]) == 0
+    with mock.patch.object(m, "action_atelier", return_value=None) as fn:
+        assert m.main(["atelier", "shop"]) == 0
+    assert fn.call_args.kwargs["groupe"] is False
 
 
 # ── _after_remove_bookkeeping (consommé par Task 5) ──────────────────────────
