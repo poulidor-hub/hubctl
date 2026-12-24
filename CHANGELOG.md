@@ -1,3 +1,29 @@
+## [0.38.0] - 24 décembre 2026
+
+### ⚡ Agent hôte : deux routes admin de lecture pour le Hub — vues Connexions et Firewall
+- **Ajouté** `GET /interfaces` (`hubctl_cli/net_interfaces.py`) : interfaces réseau de
+  l'hôte — compteurs cumulés depuis `/sys/class/net/*/statistics`, nature de chaque
+  interface (wireguard via sysfs ou le nom `wg<n>` — le dossier sysfs `wireguard` est
+  absent sur certains noyaux, vérifié sur l'hôte de référence ; pont noyau ; veth ;
+  physique ; `other` pour le reste), et préfixes connectés des interfaces physiques
+  (routes connectées de `/proc/net/route`) pour la classification « réseau local ».
+  Zéro commande netlink (`ip`, `ss` interdits par le `RestrictAddressFamilies` de
+  l'unité — lecture via `/proc` et `/sys`).
+- **Ajouté** `GET /host-state` (`hubctl_cli/host_state.py`) : état systemd de
+  `hub-vpn-firewall` et `ufw` (`systemctl is-enabled/is-active` — un état inconnu vaut
+  `null`, « active » n'est jamais présenté comme preuve de cloisonnement), `ENABLED`
+  de `/etc/ufw/ufw.conf`, politiques par défaut de `/etc/default/ufw`,
+  `net.ipv4.ip_forward`, noyau, version d'iptables de l'hôte.
+- Les deux routes sont GET, protégées par le token `X-Atelier-Token` (401/403/405 comme
+  les autres), et répondent toujours 200 JSON : une section en échec →
+  `service: "degraded"` + `errors[section]` — jamais de 5xx, jamais de valeur inventée.
+  Un contenu non UTF-8 dégrade la section. Un `iptables` absent dégrade la section
+  `facts`. Pire cas `/host-state` ~20 s si D-Bus répond lentement (4 appels `systemctl`,
+  5 s de délai chacun — le timeout du proxy Hub est de 30 s).
+- Lecture seule : aucune écriture iptables, aucune commande à argument libre (liste
+  fixe). Relecture de branche effectuée (passe de correction : repli wireguard par nom,
+  lectures UTF-8 strictes dégradées) — 2138 tests de la suite complète au vert.
+
 ## [0.37.2] - 24 décembre 2026
 
 ### ⚡ Corrections avant publication : `pg_service`, secrets de journal, permissions des dumps
